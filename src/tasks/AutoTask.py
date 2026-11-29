@@ -3270,7 +3270,7 @@ class AutoTask(MyBaseTask):
             return False
         return any("购买" in (it.get("t") or "") for it in self._texts(frame))
 
-    def _scroll_shelf(self, frame, direction=1, min_shift=8.0):
+    def _scroll_shelf(self, frame, direction=1, min_shift=8.0, allow_drag=True):
         """把货架滚动一屏，返回 (实际位移px, 新帧)。direction>0 = 看下面的商品。
 
         先试滚轮，位移不够就改拖拽 —— 这家店的 ScrollRect 不响应合成滚轮
@@ -3280,6 +3280,9 @@ class AutoTask(MyBaseTask):
         这时位移量不出来（画面被面板盖住）。处理办法是点 X 关掉再量一遍 ——
         拖拽其实往往已经滚动了，不必重拖。同一次进店连续失败 3 次就彻底关掉拖拽
         （2026-11-29 实跑：一个店连弹 9 次详情，光在开关面板）。
+
+        allow_drag=False：只滚轮。**「滚回顶部」必须这么调** —— 已经在顶部时拖拽只会
+        把第一张卡当点击弹详情，白折腾两轮还误把拖拽禁用掉（2026-11-29 第 1 周第 1 天）。
         """
         cfg = self._tuning().get("shop") or {}
         notches = max(1, int(cfg.get("wheel_notches", 6)))
@@ -3290,7 +3293,7 @@ class AutoTask(MyBaseTask):
         shift = self._shelf_shift(before, f)
         if abs(shift) >= min_shift:
             return shift, f
-        if getattr(self, "shop_drag_off", False):
+        if not allow_drag or getattr(self, "shop_drag_off", False):
             return 0.0, f
 
         fails = 0
@@ -3344,7 +3347,8 @@ class AutoTask(MyBaseTask):
         #    或者上一次进来时滚过），如果直接往下滚，屏幕上方那半屏永远读不到
         #    （2026-11-28 玩家：「白神的笔记应该在屏幕上面，没买到」）。
         for _ in range(6):
-            up, f = self._scroll_shelf(frame, -1, min_shift)
+            # 只滚轮：已经在顶部时拖拽只会弹商品详情，白费两轮还会误禁用拖拽
+            up, f = self._scroll_shelf(frame, -1, min_shift, allow_drag=False)
             if f is None:
                 break
             frame = f                       # ⚠️ 不能用 `f or frame`：ndarray 没有布尔值

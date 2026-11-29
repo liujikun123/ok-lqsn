@@ -156,10 +156,14 @@ class ScanStub(Stub):
     def _tuning(self):
         return {"shop": {"scroll_scan": True, "scan_pages": 3, "min_shift": 8}}
 
-    def _scroll_shelf(self, frame, direction=1, min_shift=8.0):
+    def _scroll_shelf(self, frame, direction=1, min_shift=8.0, allow_drag=True):
         self.wheel_calls.append(direction)      # 借这个计数器记「滚了几次」
         if not self.shifts:
             return 0.0, None
+        if not allow_drag:
+            # 滚回顶部只走滚轮：桩里直接把「没动」当到顶
+            self.shifts.pop(0)
+            return 0.0, make_frame()
         return self.shifts.pop(0)
 
     def _frame(self):
