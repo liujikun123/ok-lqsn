@@ -3324,34 +3324,27 @@ class AutoTask(MyBaseTask):
         if not allow_drag or getattr(self, "shop_drag_off", False):
             return 0.0, f
 
-        fails = 0
-        while fails < 2:
-            # 拖拽：看下面就从下往上拖，看上面就从上往下拖
+        # 拖拽起点必须落在**卡片之间的缝隙**里。实拍 1600x900（101007_shop_top.png）量的：
+        #   三列卡片 x ≈ 0.167~0.352 / 0.370~0.556 / 0.574~0.759
+        #   → 列缝中心 0.361、0.565；两行之间的行缝中心 y ≈ 0.73。
+        # 起点压在卡片上时，游戏会把它当成「点开这张卡」，右页换成该商品、货架一动不动
+        # → 位移量出来是 0（2026-11-29 实跑反复出现）。
+        # 一旦 ScrollRect 接管了拖拽，途中经过卡片没有关系，所以终点可以随便给。
+        anchors = [(float(x), float(y)) for x, y in
+                   (cfg.get("drag_anchors") or [(0.361, 0.73), (0.565, 0.73)])]
+        for ax, ay in anchors:
             if direction > 0:
-                self._drag_rel(0.30, 0.78, 0.30, 0.30)
+                self._drag_rel(ax, ay, ax, max(0.12, ay - 0.30))
             else:
-                self._drag_rel(0.30, 0.30, 0.30, 0.78)
-            time.sleep(0.15)
+                self._drag_rel(ax, ay, ax, min(0.90, ay + 0.20))
+            time.sleep(0.2)
             f2 = self._frame()
             shift2 = self._shelf_shift(before, f2)
-            if not self._shop_detail_open(f2):
-                if abs(shift2) >= min_shift:
-                    self.log_info(f"[商店] 滚轮没拉动货架 → 改用拖拽，位移 {shift2:+.0f}px")
-                    return shift2, f2
-                fails += 1
-                continue
-            # 拖拽被当成点击 → 关掉面板，再量一次（拖拽多半已经把货架滚过去了）
-            fails += 1
-            self.log_info("[商店] 拖拽被当成点击弹出了商品详情 → 点右上角 X 关掉再量")
-            self.click_relative(0.91, 0.148)
-            time.sleep(0.4)
-            f3 = self._frame()
-            shift3 = self._shelf_shift(before, f3)
-            if abs(shift3) >= min_shift:
-                return shift3, f3
-
-        self.shop_drag_off = True
-        self.log_info("[商店] 拖拽两次都没滚出货架（只在开关商品详情）→ 本次进店只用滚轮")
+            if abs(shift2) >= min_shift:
+                self.log_info(f"[商店] 滚轮没拉动货架 → 改用拖拽，位移 {shift2:+.0f}px")
+                return shift2, f2
+            self.log_info(f"[商店] 从 ({ax:.2f},{ay:.2f}) 拖拽没滚动货架，换起手点再试")
+        self.log_info("[商店] 拖拽两次都没滚出货架 → 这一屏就当到底")
         return 0.0, self._frame()
 
     def _shop_scan(self, items, frame):
@@ -3371,17 +3364,10 @@ class AutoTask(MyBaseTask):
         pages = max(1, int(cfg.get("scan_pages", 8)))
         min_shift = float(cfg.get("min_shift", 8))
 
-        # ⓪ 进店时右侧可能还挂着上次没关的商品详情（买完不退出来）。面板盖住货架右半边，
-        #    OCR 还会读到「购买」，让后面每次拖拽都被误判成「拖拽弹出了详情」
-        #    （2026-11-29 实拍 101007_shop_top.png：一进店详情就是开的）。
-        if self._shop_detail_open(frame):
-            self.log_info("[商店] 进店时右侧商品详情还开着 → 先点 X 关掉再扫货架")
-            self.click_relative(0.925, 0.163)
-            time.sleep(0.45)
-            f = self._frame()
-            if f is not None:
-                frame = f
-                items = self._texts(f)
+        # ⓪ 不要「进店先点 X 关详情」——那 X 关的是**整个商店窗口**，不是详情面板。
+        #    商店页本身就是「左页货架 + 右页详情」一体的：右页永远挂着上次点过的商品
+        #    （或提示文字）。2026-11-29 实拍 101007_shop_top.png 证实：
+        #    点右上角 X 会直接退出商店 → 之后每帧扫描 0 件、来回横跳。
 
         # ① 先滚回顶部。进店时货架**不一定是停在最上面**的（上次点进商品详情、
         #    或者上一次进来时滚过），如果直接往下滚，屏幕上方那半屏永远读不到

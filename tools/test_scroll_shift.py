@@ -201,45 +201,41 @@ def _():
     assert any(d == 1 for d in s.wheel_calls), "应该尝试过往下滚"
 
 
-class DetailStub(Stub):
-    """拖拽会弹出商品详情：_texts 里带「购买」。"""
-
-    def __init__(self, frames, detail_frames=()):
-        super().__init__(frames)
-        self.detail_frames = set(id(f) for f in detail_frames)
-
-    def _texts(self, frame):
-        if frame is not None and id(frame) in self.detail_frames:
-            return [{"t": "购买"}]
-        return []
-
-
-@case("拖拽弹出详情：关掉 X 后再量，位移够就不重拖（修实跑连弹 9 次）")
+@case("第一次起手点压在卡片上（没滚动）→ 换第二个起手点，滚成了")
 def _():
     a = make_frame()
-    stalled = make_frame(shift_px=2)       # 滚轮后：没动
-    covered = make_frame(shift_px=200)     # 拖拽后：货架确实滚了，但被详情面板盖住
-    after = make_frame(shift_px=200)       # 关掉面板后：同一位置
-    s = DetailStub([stalled, covered, after], detail_frames=[covered])
+    s = Stub([make_frame(shift_px=2),          # 滚轮：没动
+              make_frame(shift_px=3),          # 拖拽①：起点在卡片上，没滚
+              make_frame(shift_px=210)])       # 拖拽②：换到列缝，滚成了
     shift, f = s._scroll_shelf(a, 1)
-    assert len(s.drag_calls) == 1, f"关了面板就该收工，实际拖了 {len(s.drag_calls)} 次"
-    assert abs(shift) >= 8, f"应报关面板后的真实位移，实际 {shift:.1f}"
-    assert any("关掉再量" in m for m in s.logs), s.logs
-    assert f is after
+    assert len(s.drag_calls) == 2, f"应该换起手点再拖一次，实际 {len(s.drag_calls)}"
+    assert abs(shift) >= 8, f"位移应按第二次算，实际 {shift:.1f}"
+    assert any("换起手点" in m for m in s.logs), s.logs
 
 
-@case("拖拽两次都只弹详情 → 关掉拖拽，本次进店只用滚轮")
+@case("两次起手点都没滚 → 返回 0 当到底，但不禁用整店拖拽")
 def _():
     a = make_frame()
-    d1, d2 = make_frame(), make_frame()
-    s = DetailStub([d1, make_frame(), d2, make_frame()], detail_frames=[d1, d2])
+    s = Stub([make_frame(shift_px=2), make_frame(shift_px=2),
+              make_frame(shift_px=2), make_frame(shift_px=2)])
     shift, _f = s._scroll_shelf(a, 1)
     assert shift == 0, shift
-    assert getattr(s, "shop_drag_off", False) is True, "两次失败后应关掉拖拽"
-    # 再滚一次：不该再拖
+    assert getattr(s, "shop_drag_off", False) is False, "不该因为一屏没滚就关掉拖拽"
+    # 下一屏还能继续拖
     before = len(s.drag_calls)
+    s.frames = [make_frame(shift_px=2), make_frame(shift_px=200)]
     s._scroll_shelf(a, 1)
-    assert len(s.drag_calls) == before, "已关掉拖拽还在拖"
+    assert len(s.drag_calls) > before, "下一屏应该还允许拖拽"
+
+
+@case("拖拽起点落在卡片间隙（不能压在卡片中心）")
+def _():
+    a = make_frame()
+    s = Stub([make_frame(shift_px=2), make_frame(shift_px=200)])
+    s._scroll_shelf(a, 1)
+    assert s.drag_calls, "应该拖过"
+    x0, y0, x1, y1 = s.drag_calls[0]
+    assert abs(x0 - 0.361) < 0.03 and abs(y0 - 0.73) < 0.05, (x0, y0, x1, y1)
 
 
 def main():
