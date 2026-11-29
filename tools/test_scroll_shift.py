@@ -86,6 +86,10 @@ class Stub:
     def click_relative(self, *a, **kw):
         self.logs.append(f"click_relative {a}")
 
+    def _yellow_rect_center(self, frame, roi=None):
+        """桩里没有黄按钮 —— 详情与否只靠 _texts 里的「购买」。"""
+        return None
+
     # ---- 被测方法 ----
     _shelf_shift = AutoTask._shelf_shift
     _scroll_shelf = AutoTask._scroll_shelf

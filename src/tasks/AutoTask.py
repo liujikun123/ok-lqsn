@@ -713,8 +713,13 @@ class AutoTask(MyBaseTask):
             win32api.SetCursorPos((x0, y0))
             time.sleep(0.1)
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+            # Unity 的 ScrollRect 有拖动阈值（约 5~10px）。先挪一小段并停一下，
+            # 让游戏先认定「这是拖拽、不是点卡片」，再走完剩下的 —— 否则会滑出商品详情。
+            win32api.SetCursorPos((int(x0 + (x1 - x0) * 0.08),
+                                   int(y0 + (y1 - y0) * 0.08)))
+            time.sleep(0.06)
             for i in range(1, int(steps) + 1):
-                t = i / float(steps)
+                t = 0.08 + 0.92 * (i / float(steps))
                 win32api.SetCursorPos((int(x0 + (x1 - x0) * t),
                                        int(y0 + (y1 - y0) * t)))
                 time.sleep(gap)
@@ -3265,10 +3270,18 @@ class AutoTask(MyBaseTask):
             return 0.0
 
     def _shop_detail_open(self, frame):
-        """当前这帧是不是「商品详情」浮层（右侧滑出面板，底部黄色按钮写着价格）。"""
+        """当前这帧是不是「商品详情」浮层。
+
+        两个判据，缺一不可：
+        - 底部有黄色大按钮（按钮上写的是**价格数字**，不是「购买」两个字，OCR 拿不到词）；
+        - 或者文字里出现了「购买」（个别版本会写）。
+        2026-11-29 教训：只按「购买」判断 → 详情面板开着也看不出来，拖拽一直被冤枉。
+        """
         if frame is None:
             return False
-        return any("购买" in (it.get("t") or "") for it in self._texts(frame))
+        if any("购买" in (it.get("t") or "") for it in self._texts(frame)):
+            return True
+        return self._yellow_rect_center(frame) is not None
 
     def _scroll_shelf(self, frame, direction=1, min_shift=8.0, allow_drag=True):
         """把货架滚动一屏，返回 (实际位移px, 新帧)。direction>0 = 看下面的商品。
