@@ -237,6 +237,10 @@ class AutoTask(MyBaseTask):
         # 防止「白神的馈赠」这种 OCR 定位歪了的情况反复点同一张卡（2026-11-28 实测连点 4 次）。
         self.shop_tried_names = {}
         self.shop_drag_off = False   # 新的一次进店：重新允许拖拽翻货架
+        # 进店只扫一次货架、排一张购买名单（2026-11-29 玩家：别每买一件就重扫）。
+        self.shop_scan_done = False
+        self.shop_plan_queue = []
+        self.shop_plan_pages = 0
         # 进店当天是星期几（1~7）：周六不囤精力药，商店页本身读不到星期X
         self.shop_weekday = None
         # 本轮主训人员（每局会换，由 _main_char_of_round 从画面上认，不写死名字）
@@ -2883,10 +2887,7 @@ class AutoTask(MyBaseTask):
         if wk is not None and wk >= end_week:
             force_days = [int(x) for x in (shop_cfg.get("endgame_days") or [1, 3])]
             if wd_read is None or wd_read in force_days:
-                self.shop_bought_trip = 0
-                self.shop_bought_cats = set()
-                self.shop_tried_names = {}
-                self.shop_drag_off = False   # 新的一次进店：重新允许拖拽翻货架
+                self._shop_enter_reset()     # 新的一次进店：件数/名单/拖拽全部清零
                 return self._shop_verdict(
                     items, True,
                     f"第 {wk} 周收尾期（第{wd_read}天）→ 固定进店，把钱花在属性上")
@@ -2908,19 +2909,27 @@ class AutoTask(MyBaseTask):
             st = self.stamina if self.stamina is not None else 999
         below = int(((shop_cfg.get("rules") or {}).get("stamina") or {}).get("when_below", 50))
         if st < below:
-            self.shop_bought_trip = 0      # 新的一次进店，件数从 0 数
-            self.shop_bought_cats = set()  # 本次进店已买过的类别（精力药只买一件）
-            self.shop_tried_names = {}
-            self.shop_drag_off = False   # 新的一次进店：重新允许拖拽翻货架
+            self._shop_enter_reset()     # 新的一次进店：件数/名单/拖拽全部清零
             return self._shop_verdict(items, True, f"精力 {st} < {below}")
         badge = self._shop_new_badge(items, frame, shop)
         if badge:
-            self.shop_bought_trip = 0
-            self.shop_bought_cats = set()
-            self.shop_tried_names = {}
-            self.shop_drag_off = False   # 新的一次进店：重新允许拖拽翻货架
+            self._shop_enter_reset()
             return self._shop_verdict(items, True, "商店图标挂着「新品上市」")
         return self._shop_verdict(items, False, f"精力 {st} ≥ {below}、图标没有「新品上市」")
+
+    def _shop_enter_reset(self):
+        """一次新进店：件数、已买类别、试过次数、拖拽开关、**货架名单**全部清零。
+
+        名单（shop_plan_queue）必须清 —— 不清的话下一次进店会照上次的名单点，
+        而货架已经换过一批货了（2026-11-29）。
+        """
+        self.shop_bought_trip = 0
+        self.shop_bought_cats = set()
+        self.shop_tried_names = {}
+        self.shop_drag_off = False       # 新的一次进店：重新允许拖拽翻货架
+        self.shop_scan_done = False      # 还没扫这一次的货架
+        self.shop_plan_queue = []
+        self.shop_plan_pages = 0
 
     def _shop_verdict(self, items, ok, why):
         """统一的「今天进不进店」出口：结论一变就打一行，同一天同结论只打一次。
@@ -3203,21 +3212,6 @@ class AutoTask(MyBaseTask):
             uniq.append(o)
         return uniq
 
-    def _shop_find_now(self, name):
-        """在当前画面里按名字找商品框（滚动之后坐标会变，不能拿旧帧的坐标点）。"""
-        f = self._frame()
-        if f is None:
-            return None
-        best = None
-        for it in self._texts(f):
-            t = (it.get("t") or "").strip()
-            if not t:
-                continue
-            if t == name or (len(t) >= 2 and (t in name or name in t)):
-                if best is None or len(t) > len(best.get("t") or ""):
-                    best = it
-        return best
-
     def _shop_zero_names(self, items):
         """货架上标价 0 的商品名 —— 玩家说的「每次上新都有的、本次训练专属」那件。
 
@@ -3451,14 +3445,23 @@ class AutoTask(MyBaseTask):
                     if (it["t"] or "").strip() and it["t"] not in skip)
         return "|".join(ts)
 
-    def _shop_plan(self, offers, cfg):
+    def _shop_plan(self, offers, cfg, taken=None, sim=None):
         """按白名单挑一件要买的，返回 (offer, 原因) 或 (None, 不买的原因)。
 
         优先级 order：0 元馈赠 > 特训牛奶 > 精力饮料 > 摇摆饮料 > 器材手册 > 器材暴击 > …
         每条规则都能单独关（on: false）、单独设价格上限（max_price）、
         牛奶和精力饮料都要求「精力 < when_below」，器材暴击还要求「上一场器材上有人」。
+
+        `taken` / `sim`：给 `_shop_plan_all` 排整份名单用（玩家 2026-11-29：
+        「进店扫一遍 → 规划好买哪些 → 直接点」，不要再买一件扫一遍）。
+        - taken：已经排进名单的 (名字, 价格)，从货架上先摘掉；
+        - sim：{"gold": 模拟剩余金币, "cats": 模拟已买类别}，让第二件起仍按「买完还剩多少」算。
         """
         rules = cfg.get("rules") or {}
+        taken = taken or set()
+        sim = sim or {}
+        if taken:
+            offers = [o for o in offers if (o["name"], o["price"]) not in taken]
         # 收尾期（第 7 周起，玩家 2026-11-28）：钱留着没用了 → 属性道具优先、买光、不留底。
         # 周次从 self.shop_week 取（进店那天记下的「第N周」），读不到就不算收尾期。
         try:
@@ -3484,7 +3487,7 @@ class AutoTask(MyBaseTask):
         # 收尾期（第 7 周起）钱花完就花完，不再留底（玩家 2026-11-28）。
         keep = 0 if (endgame or getattr(self, "notes_done", False)) else int(
             cfg.get("keep_gold", self.GOLD_KEEP))
-        gold = getattr(self, "gold", None)
+        gold = sim["gold"] if "gold" in sim else getattr(self, "gold", None)
 
         def payable(o):
             """买完之后金币仍要 ≥ keep（玩家 2026-11-27 的口径：不是买之前够，是买完还够）。"""
@@ -3530,7 +3533,8 @@ class AutoTask(MyBaseTask):
         # 紧急档：精力见底时先买饮料保命（否则今天直接练不动）。
         # 精力还宽裕时才按 order 走，牛奶（永久降低训练精力消耗）排在饮料前面。
         # 已经买过一件精力类 → 不再重复买（顶栏精力不一定马上刷新，旧值会让人以为还缺）。
-        bought_cats = getattr(self, "shop_bought_cats", None) or set()
+        bought_cats = set(getattr(self, "shop_bought_cats", None) or ()) | set(
+            sim.get("cats") or ())
         urgent_rule = rules.get("stamina") or {}
         urgent = int(urgent_rule.get("urgent_below", 35))
         if st is not None and st < urgent:
@@ -3632,7 +3636,9 @@ class AutoTask(MyBaseTask):
         # 断点续跑时 JSON 恢复回来的是 list，统一成 set 才能 add
         if not isinstance(getattr(self, "shop_bought_cats", None), set):
             self.shop_bought_cats = set(getattr(self, "shop_bought_cats", None) or ())
-        offers = self._shop_scan(items, frame)
+        # 进店第一次进来才扫货架；之后这个 step 只按名单买，不再扫（玩家 2026-11-29）。
+        first_scan = not getattr(self, "shop_scan_done", False)
+        offers = self._shop_scan(items, frame) if first_scan else []
         # 一件都没读出来 = 这页没解析成功，不能据此断言「店里没有精力道具」
         # （否则会把「高风险改练意识」那条规则带偏），保持 None。
         if offers:
@@ -3647,13 +3653,14 @@ class AutoTask(MyBaseTask):
         endgame = _wk is not None and _wk >= int(cfg.get("endgame_week", 7))
         if endgame:
             keep = 0      # 第 7 周起钱要花光（玩家 2026-11-28）
-        self.log_info("商店货架 " + "；".join(
-            f"{o['name']}[{o['kind']}]={o['price']}" for o in offers)
-            + f"｜精力 {self.stamina}｜金币 {getattr(self, 'gold', None)}"
-              f"（留底 {keep}{'，收尾期清钱' if endgame else ('，笔记已到手' if not keep else '')}）"
-              f"｜星期{getattr(self, 'shop_weekday', None)}")
-        if cfg.get("snapshot", True):
-            self._shot(frame, "shop")
+        if first_scan:
+            self.log_info("商店货架 " + "；".join(
+                f"{o['name']}[{o['kind']}]={o['price']}" for o in offers)
+                + f"｜精力 {self.stamina}｜金币 {getattr(self, 'gold', None)}"
+                  f"（留底 {keep}{'，收尾期清钱' if endgame else ('，笔记已到手' if not keep else '')}）"
+                  f"｜星期{getattr(self, 'shop_weekday', None)}")
+            if cfg.get("snapshot", True):
+                self._shot(frame, "shop")
 
         if not self.config.get("商店自动购买", True):
             return self._leave_shop(items, frame)
@@ -3663,41 +3670,153 @@ class AutoTask(MyBaseTask):
         max_buy = int(cfg.get("max_buy_per_run", 4))
         if endgame:
             max_buy = int(cfg.get("max_buy_endgame", 99))   # 收尾期：手上有多少买多少
-        if self.shop_bought_trip >= max_buy:
+        left = max_buy - self.shop_bought_trip
+        if left <= 0:
             self.log_info(f"本次进店已买 {self.shop_bought_trip} 件（上限 {max_buy}），先出去")
             return self._leave_shop(items, frame)
 
-        o, why = self._shop_plan(offers, cfg)
-        if o is None:
-            self.log_info(f"商店：{why}")
+        # 2026-11-29 玩家：「进店就扫一遍货架 → 规划好买哪些 → 规划完直接点，
+        # 别每买一件就重扫一遍」。名单一次排好，买的过程只重读**当前这一屏**。
+        # queue 存在 self 上：一个 step 买一件，买完/被浮层打断都还能接着排下一件。
+        if not getattr(self, "shop_scan_done", False):
+            plan = self._shop_plan_all(offers, cfg, left)
+            self.shop_scan_done = True
+            self.shop_plan_queue = [{"name": o["name"], "price": o["price"],
+                                     "kind": o["kind"], "why": why} for o, why in plan]
+            self.shop_plan_pages = 0
+            if not self.shop_plan_queue:
+                return self._leave_shop(items, frame)
+            self.log_info("[商店] 本次计划 " + "；".join(
+                f"{o['name']}({o['price']}元/{why})" for o, why in plan))
+        if not self.shop_plan_queue:
+            self.log_info(f"[商店] 名单买完（本次进店 {self.shop_bought_trip} 件）→ 出去")
             return self._leave_shop(items, frame)
+        self._shop_buy_step()
+        return True
 
-        # 滚动扫描会把画面挪过，坐标要以「现在这一帧」重新定位的为准
-        hit = self._shop_find_now(o["name"]) or o["item"]
+    def _shop_plan_all(self, offers, cfg, max_buy):
+        """把整次进店要买的东西**一次排完**：反复调 `_shop_plan`，把选走的从货架上摘掉，
+        金币和「已买类别」按模拟值往下算（买完剩多少仍要 ≥ keep，精力药只买一件）。
+
+        返回 [(offer, 原因)]，顺序就是购买顺序。
+        """
+        plan, taken = [], set()
+        sim = {"gold": getattr(self, "gold", None), "cats": set()}
+        for _ in range(max(0, int(max_buy))):
+            o, why = self._shop_plan(offers, cfg, taken=taken, sim=sim)
+            if o is None:
+                if not plan:
+                    self.log_info(f"商店：{why}")
+                break
+            plan.append((o, why))
+            taken.add((o["name"], o["price"]))
+            sim["cats"].add(o["kind"])
+            if o["price"] and sim["gold"] is not None:
+                sim["gold"] = int(sim["gold"]) - int(o["price"])
+        return plan
+
+    def _shop_screen(self):
+        """只读当前这一帧的货架（不滚、不重扫），返回 (offers, frame)。"""
+        f = self._frame()
+        if f is None:
+            return [], None
+        return self._shop_offers(self._texts(f), f), f
+
+    @staticmethod
+    def _shop_core(name):
+        """商品名的比对用「去掉 ±/奇妙/空白 的核心字」，OCR 常把前后缀读丢或读错。"""
+        t = re.sub(r"[+\-＋－\s]", "", name or "")
+        t = t.replace("奇妙", "")
+        return t
+
+    def _shop_match(self, offers, name):
+        """在当前这一屏里找计划中的那件（名字模糊匹配，返回 offer 或 None）。
+
+        三级优先：原名全等 → 去掉 ±/奇妙 后全等 → 互相包含（取最长的）。
+        「精力饮料」和「精力饮料+」只差一个加号，所以不能一上来就按核心字模糊匹配。
+        """
+        core = self._shop_core(name)
+        if len(core) < 2:
+            return None
+        for o in offers:
+            if o["name"] == name:
+                return o
+        for o in offers:
+            if self._shop_core(o["name"]) == core:
+                return o
+        best = None
+        for o in offers:
+            c = self._shop_core(o["name"])
+            if len(c) >= 2 and (c in core or core in c):
+                if best is None or len(c) > len(self._shop_core(best["name"])):
+                    best = o
+        return best
+
+    def _shop_buy_step(self):
+        """按名单买**一件**（一个 step 只买一件，浮层/动画期间不硬买）。
+
+        只在当前这一屏重新 OCR 定位（卡片买掉会消失、后面的整体上移，坐标不能用旧的），
+        本屏找不到名单里的东西才往下翻一屏。翻不动/翻够 3 屏就清空名单收工。
+        """
+        todo = self.shop_plan_queue
+        offers_now, frame = self._shop_screen()
+        if frame is None:
+            return False
+        for i, o in enumerate(todo):
+            hit = self._shop_match(offers_now, o["name"])
+            if hit is not None:
+                todo.pop(i)
+                return self._shop_try_buy(o, o.get("why") or "list", hit)
+        if int(getattr(self, "shop_plan_pages", 0) or 0) >= 3:
+            self.log_info("[商店] 名单里剩下的翻了 3 屏都没见到 → 收工")
+            todo.clear()
+            return False
+        shift, f = self._scroll_shelf(frame, 1)
+        self.shop_plan_pages = int(getattr(self, "shop_plan_pages", 0) or 0) + 1
+        if f is None or shift < 8:
+            self.log_info("[商店] 再往下翻不动了 → 名单里剩下的这屏没有，收工")
+            todo.clear()
+            return False
+        self.log_info(f"[商店] 这一屏没有名单里的商品 → 往下翻一屏"
+                      f"（第 {self.shop_plan_pages} 屏，位移 {shift:+.0f}px）")
+        return False
+
+    def _shop_try_buy(self, o, why, hit):
+        """点开一件、等详情面板画出来、核对标题、按黄色按钮买下。买成功返回 True。"""
         tried = getattr(self, "shop_tried_names", None)
         if not isinstance(tried, dict):
             tried = self.shop_tried_names = {}
         tried[o["name"]] = (tried.get(o["name"]) or 0) + 1
-        self._click_item(hit, f"[商店-{why} 「{o['name']}」{o['price']}元]")
-        self.sleep(0.9)
-        f2 = self._frame()
-        if f2 is not None and not self._shop_detail_ok(f2, o["name"]):
-            # 点开的不是想买的那张卡（实拍 195626：想点「白神的馈赠」，面板却是「弹跳秘籍+」
-            # 100 元）→ 不买，按右上角 X 退掉，别把钱花错地方。
-            self.log_warning(f"点开「{o['name']}」后详情面板对不上 → 不买，关掉详情")
-            self.click_relative(0.843, 0.155)
-            return True
-        if f2 is not None:
-            # 点开商品后右侧滑出详情面板，底部是**黄色大按钮**，上面写的是价格数字
-            # （不是「购买」两个字），OCR 拿不到关键词，只能按色块定位。
-            c = self._yellow_rect_center(f2, (0.55, 0.55, 0.98, 0.95))
-            if c:
-                self.log_info(f"点击购买按钮 @({int(c[0])},{int(c[1])})")
-                self.click(c[0], c[1])
-                self.sleep(0.6)
-            else:
-                self.log_warning("没找到右侧的黄色购买按钮，改按 OCR 确认词找")
-                self._click_confirm(self._texts(f2), f2)
+        self._click_item(hit["item"], f"[商店-{why} 「{o['name']}」{o['price']}元]")
+        # 面板是滑出来的，固定 0.9s 常常还没画完（2026-11-29 实跑 10:51：点「白神特制饮料」，
+        # 0.9s 后读到的还是上一件「奇妙防守秘籍+」→ 判成点错，白瞎一次）。
+        f2 = None
+        opened = False
+        for i in range(6):
+            self.sleep(0.45 if i else 0.6)
+            f2 = self._frame()
+            if f2 is None:
+                continue
+            if not self._shop_detail_open(f2):
+                continue
+            if self._shop_detail_ok(f2, o["name"]):
+                opened = True
+                break
+        if not opened:
+            # 不点 X：右上角那颗 X 关的是**整个商店**（2026-11-29 实跑证实），
+            # 点错卡片时只要不按购买，退出去重扫反而更贵。
+            self.log_warning(f"点开「{o['name']}」没等到匹配的详情面板（面板可能还停在上一件）"
+                             f"→ 这件不买")
+            return False
+        # 点开商品后右侧滑出详情面板，底部是**黄色大按钮**，上面写的是价格数字
+        # （不是「购买」两个字），OCR 拿不到关键词，只能按色块定位。
+        c = self._yellow_rect_center(f2, (0.55, 0.55, 0.98, 0.95))
+        if not c:
+            self.log_warning("没找到右侧的黄色购买按钮 → 这件不买")
+            return False
+        self.log_info(f"点击购买按钮 @({int(c[0])},{int(c[1])})")
+        self.click(c[0], c[1])
+        self.sleep(0.8)
         self.shop_bought_trip += 1
         self.shop_bought += 1
         self.shop_bought_cats.add(o["kind"])
@@ -3762,6 +3881,10 @@ class AutoTask(MyBaseTask):
         连点「已买 4 件」（2026-11-23 12:06 实测卡了 10 步）。
         这里改成：先按文字找，找不到就点右上角 X 的比例坐标 (0.843, 0.155)。
         """
+        # 出店就把本次进店的名单/扫描状态清掉，下次进店重新扫一遍货架（玩家 2026-11-29）
+        self.shop_scan_done = False
+        self.shop_plan_queue = []
+        self.shop_plan_pages = 0
         it = self._find(items, STOP_WORDS, exact=True)
         if it:
             self._click_item(it, "[关闭商店]")
@@ -6368,6 +6491,10 @@ class AutoTask(MyBaseTask):
         # 防止「白神的馈赠」这种 OCR 定位歪了的情况反复点同一张卡（2026-11-28 实测连点 4 次）。
         self.shop_tried_names = {}
         self.shop_drag_off = False   # 新的一次进店：重新允许拖拽翻货架
+        # 进店只扫一次货架、排一张购买名单（2026-11-29 玩家：别每买一件就重扫）。
+        self.shop_scan_done = False
+        self.shop_plan_queue = []
+        self.shop_plan_pages = 0
         # 进店当天是星期几（1~7）：周六不囤精力药，商店页本身读不到星期X
         self.shop_weekday = None
         # 本轮主训人员（每局会换，由 _main_char_of_round 从画面上认，不写死名字）

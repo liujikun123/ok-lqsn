@@ -18,6 +18,7 @@ class Box:
 
 class Stub:
     _want_shop = AutoTask._want_shop
+    _shop_enter_reset = AutoTask._shop_enter_reset
     _shop_verdict = AutoTask._shop_verdict
     _shop_new_badge = AutoTask._shop_new_badge
     _shop_day_key = AutoTask._shop_day_key
