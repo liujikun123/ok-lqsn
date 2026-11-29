@@ -667,6 +667,10 @@ class AutoTask(MyBaseTask):
         2026-11-27 录制确认：商店货架、选人/选笔记/选器材的卡片列表都是 ScrollRect，
         滚轮和拖拽都能滚。滚轮每次固定一格、没有惯性残余，比拖拽好控制 ——
         拖拽松手后还会惯性滑一段，落点会差半行，滚轮不会。
+
+        2026-11-29 修正：**商店货架不吃滚轮**。实拍复核：连发 3 格，画面只挪 1.6px
+        （相位相关 0.997，等于没动）。所以 `_scroll_shelf` 里滚轮只是第一下试探，
+        拉不动就转拖拽 —— 别的列表（选人/笔记/器材）仍然靠滚轮，那里是好用的。
         """
         h = self._game_hwnd()
         if not h:
@@ -685,6 +689,39 @@ class AutoTask(MyBaseTask):
             return True
         except Exception as e:
             self.log_warning(f"滚轮失败：{e}")
+            return False
+
+    def _drag_rel(self, rx0, ry0, rx1, ry1, steps=10, gap=0.02):
+        """在窗口里从 (rx0,ry0) 按住拖到 (rx1,ry1)（相对坐标）。
+
+        2026-11-29 玩家反馈「商店滚轮只有几个像素」+ 实拍复核（同一家店连翻 4 屏，
+        画面只位移 1.6px，相关度 0.997）→ 这家店的 ScrollRect **不吃合成滚轮事件**，
+        只能拖。拖动分段发 SetCursorPos（不是一次跳到终点），否则游戏当成一次点击。
+        """
+        h = self._game_hwnd()
+        if not h:
+            return False
+        self._ensure_foreground()
+        try:
+            import win32api
+            import win32con
+            import win32gui
+            _, _, cw, ch = win32gui.GetClientRect(h)
+            x0, y0 = win32gui.ClientToScreen(h, (int(cw * rx0), int(ch * ry0)))
+            x1, y1 = win32gui.ClientToScreen(h, (int(cw * rx1), int(ch * ry1)))
+            win32api.SetCursorPos((x0, y0))
+            time.sleep(0.1)
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+            for i in range(1, int(steps) + 1):
+                t = i / float(steps)
+                win32api.SetCursorPos((int(x0 + (x1 - x0) * t),
+                                       int(y0 + (y1 - y0) * t)))
+                time.sleep(gap)
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            time.sleep(0.45)
+            return True
+        except Exception as e:
+            self.log_warning(f"拖拽失败：{e}")
             return False
 
     def _click_item(self, it, why=""):
@@ -3192,6 +3229,74 @@ class AutoTask(MyBaseTask):
                 out.append(t)
         return out
 
+    # 货架区域（相对坐标）：滚动前后只比这一块，顶栏金币/精力在闪，会污染位移估计
+    SHELF_BOX = (0.10, 0.14, 0.66, 0.93)
+
+    def _shelf_shift(self, f0, f1):
+        """两帧之间货架区的垂直位移（像素，正数=内容往上走了，即看到了下面的商品）。
+
+        2026-11-29：玩家说「滚轮只滚了几个像素，根本没看到全部商品」，查日志发现
+        连翻 4 屏读到的是同一批货（「0 元锚点」在第 1 屏和第 2 屏各出现一次）。
+        光看「有没有新商品」分不清「滚了但都是重名」和「压根没滚」，所以这里直接
+        用相位相关量位移。读不出来返回 0（调用方按「没动」处理）。
+        """
+        try:
+            import cv2
+            import numpy as np
+            if f0 is None or f1 is None or f0.shape != f1.shape:
+                return 0.0
+            h, w = f0.shape[:2]
+            x0, y0, x1, y1 = self.SHELF_BOX
+            a = f0[int(h * y0):int(h * y1), int(w * x0):int(w * x1)]
+            b = f1[int(h * y0):int(h * y1), int(w * x0):int(w * x1)]
+            ga = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            gb = cv2.cvtColor(b, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            ga = cv2.resize(ga, (0, 0), fx=0.5, fy=0.5)
+            gb = cv2.resize(gb, (0, 0), fx=0.5, fy=0.5)
+            (_, dy), resp = cv2.phaseCorrelate(ga, gb)
+            if resp < 0.2:          # 相关度太低 = 根本不是同一块货架，别瞎报位移
+                return 0.0
+            return -dy * 2.0        # 缩过一半；phaseCorrelate 的 dy 是「b 相对 a」的位移
+        except Exception:
+            return 0.0
+
+    def _scroll_shelf(self, frame, direction=1, min_shift=8.0):
+        """把货架滚动一屏，返回 (实际位移px, 新帧)。direction>0 = 看下面的商品。
+
+        先试滚轮，位移不够就改拖拽 —— 这家店的 ScrollRect 不响应合成滚轮
+        （2026-11-29 实测 3 格只有 1.6px），拖拽才动得动。
+        """
+        cfg = self._tuning().get("shop") or {}
+        notches = max(1, int(cfg.get("wheel_notches", 6)))
+        before = frame
+        self._wheel(0.35, 0.38, direction * notches)
+        time.sleep(0.4)
+        f = self._frame()
+        shift = self._shelf_shift(before, f)
+        if abs(shift) >= min_shift:
+            return shift, f
+        # 滚轮没拉动 → 拖拽：看下面就从下往上拖，看上面就从上往下拖
+        if direction > 0:
+            self._drag_rel(0.30, 0.78, 0.30, 0.30)
+        else:
+            self._drag_rel(0.30, 0.30, 0.30, 0.78)
+        f2 = self._frame()
+        shift2 = self._shelf_shift(before, f2)
+        if abs(shift2) < min_shift:
+            # 拖拽都没动：可能是被当成点击、弹出了商品详情页（右侧黄按钮）
+            if any("购买" in (it.get("t") or "")
+                   for it in self._texts(f2 if f2 is not None else before)):
+                self.log_info("[商店] 拖拽被当成点击弹出了商品详情 → 点右上角 X 关掉重试")
+                self.click_relative(0.91, 0.148)
+                time.sleep(0.4)
+                f3 = self._frame()
+                self._drag_rel(0.30, 0.78, 0.30, 0.30)
+                f4 = self._frame()
+                return self._shelf_shift(before, f4), f4
+        else:
+            self.log_info(f"[商店] 滚轮没拉动货架 → 改用拖拽，位移 {shift2:+.0f}px")
+        return shift2, f2
+
     def _shop_scan(self, items, frame):
         """货架从头滚到底逐屏读，别只读第一屏。
 
@@ -3199,60 +3304,79 @@ class AutoTask(MyBaseTask):
         只读第一屏会把下半截的精力药整排漏掉。每次上新还有一件 0 元的本次训练
         专属商品，它不一定在第一屏 —— 所以这里滚到底再滚回顶部，
         并拿「0 元商品有没有读出来」来验证这一次上下滑是不是真的滚到底了。
+
+        2026-11-29 补：**每翻一屏都要量位移**。之前只看「文字指纹变没变」，
+        OCR 抖一个标点就算「货架动了」，于是 4 屏读的是同一批货还打「翻了 3 屏」。
         """
         cfg = self._tuning().get("shop") or {}
         if not cfg.get("scroll_scan", True):
             return self._shop_offers(items, frame)
-        pages = max(1, int(cfg.get("scan_pages", 4)))
-        down = max(1, int(cfg.get("wheel_notches", 3)))
+        pages = max(1, int(cfg.get("scan_pages", 8)))
+        min_shift = float(cfg.get("min_shift", 8))
 
         # ① 先滚回顶部。进店时货架**不一定是停在最上面**的（上次点进商品详情、
         #    或者上一次进来时滚过），如果直接往下滚，屏幕上方那半屏永远读不到
         #    （2026-11-28 玩家：「白神的笔记应该在屏幕上面，没买到」）。
-        self._wheel(0.35, 0.38, -int(pages * down))
-        time.sleep(0.3)
-        f0 = self._frame()
-        if f0 is not None:
-            items, frame = self._texts(f0), f0
-            self._shot(f0, "shop_top")
+        for _ in range(6):
+            up, f = self._scroll_shelf(frame, -1, min_shift)
+            if f is None or abs(up) < min_shift:
+                frame = f or frame
+                break
+            frame = f
+        time.sleep(0.2)
+        f0 = self._frame() or frame
+        items, frame = self._texts(f0), f0
+        self._shot(f0, "shop_top")
 
         got = list(self._shop_offers(items, frame))
         seen = {(o["name"], o["price"]) for o in got}
         first = len(got)
-        prev_sig = self._shop_sig(items)      # 上一屏的文本指纹，用来判断「到底有没有滚动」
         pages_seen = 1
+        total_shift = 0.0
+        empty_pages = 0
         zero_at = {1: self._shop_zero_names(items)}
         for i in range(pages - 1):
-            if not self._wheel(0.35, 0.38, down):
-                break
-            f = self._frame()
+            shift, f = self._scroll_shelf(frame, 1, min_shift)
             if f is None:
                 break
             # 每一屏存张图：滚轮到底有没有让货架动，光看「有没有新商品」分不清
             # 「滚了但本来就这些」和「压根没滚」（2026-11-28 要复盘这个）。
             self._shot(f, f"shoppage{i + 2}")
-            pages_seen = i + 2
-            p_items = self._texts(f)
-            sig = self._shop_sig(p_items)
-            if sig == prev_sig:
-                self.log_info(f"[商店] 翻到第 {i + 2} 屏文字和上一屏一模一样 → 货架没动，到底了")
+            if shift < min_shift:
+                self.log_info(f"[商店] 翻到第 {i + 2} 屏时货架不动了（位移 {shift:.0f}px）"
+                              f"→ 到底了，共翻 {pages_seen - 1} 屏 / 累计 {total_shift:.0f}px")
                 break
-            prev_sig = sig
+            frame = f
+            pages_seen = i + 2
+            total_shift += shift
+            p_items = self._texts(f)
             zero_at[pages_seen] = self._shop_zero_names(p_items)
             new = [o for o in self._shop_offers(p_items, f)
                    if (o["name"], o["price"]) not in seen]
             if not new:
-                self.log_info(f"[商店] 第 {i + 2} 屏没有新商品（货架动了但都是重名）")
+                empty_pages += 1
+                self.log_info(f"[商店] 第 {pages_seen} 屏（位移 {shift:.0f}px）没有新商品"
+                              f"（同类商品重名）")
+                if empty_pages >= 2:
+                    self.log_info("[商店] 连续两屏没有新商品 → 剩下的都一样，不翻了")
+                    break
                 continue
+            empty_pages = 0
             for o in new:
                 seen.add((o["name"], o["price"]))
             got.extend(new)
-            self.log_info(f"[商店] 第 {i + 2} 屏 +{len(new)} 件："
+            self.log_info(f"[商店] 第 {pages_seen} 屏（位移 {shift:.0f}px）+{len(new)} 件："
                           + "；".join(f"{o['name']}={o['price']}" for o in new))
-        self._wheel(0.35, 0.38, -int(pages * down))   # 滚回顶部，后面按第一屏坐标点
-        time.sleep(0.3)
+        # 滚回顶部，后面按第一屏坐标点
+        for _ in range(pages + 2):
+            up, f = self._scroll_shelf(frame, -1, min_shift)
+            if f is None or abs(up) < min_shift:
+                break
+            frame = f
+        time.sleep(0.2)
         hits = [(p, n) for p, names in sorted(zero_at.items()) if names for n in names]
-        self.log_info(f"[商店] 滚动扫描 {len(got)} 件（首屏 {first}，翻了 {pages_seen - 1} 屏）｜"
+        self.log_info(f"[商店] 滚动扫描 {len(got)} 件（首屏 {first}，翻了 {pages_seen - 1} 屏，"
+                      f"累计位移 {total_shift:.0f}px）｜"
                       + ("0 元锚点 " + "、".join(f"「{n}」在第 {p} 屏" for p, n in hits)
                          if hits else "没读到 0 元锚点 → 这次可能没滚到底"))
         return got
@@ -4207,17 +4331,26 @@ class AutoTask(MyBaseTask):
         """
         h, w = frame.shape[:2]
         sx, sy = w / 1920.0, h / 1080.0
-        bb = frame[:, :, 0].astype(int)
-        gg = frame[:, :, 1].astype(int)
-        rr = frame[:, :, 2].astype(int)
-        m = ((rr > 195) & (gg > 105) & (gg < 195) & (bb < 95)).astype(np.uint8)
-        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        # 【2026-11-29 玩家反馈「第四周根本没看训练选项」】第 4 周的训练项胶囊是**橙色**的
+        # （浅橙 H≈16 / S≈143），和角标撞色。原来按 BGR 判（r>195, 105<g<195, b<95），
+        # 胶囊边缘的 b≈95~110 也过线 → 角标和胶囊连成一大坨 → 轮廓超尺寸被丢掉。
+        # 实拍 W4D2：全图只剩 1 个角标能对上 5 个训练项，等于只有一项被评估。
+        # 角标本身是**满饱和**橙（S≈255），胶囊是浅橙（S≈143），用饱和度一刀切开：
+        # W1/W4 两帧实测 4 个 / 5 个，位置全对。
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        hh = hsv[:, :, 0].astype(int)
+        ss = hsv[:, :, 1].astype(int)
+        vv = hsv[:, :, 2].astype(int)
+        m = ((hh >= 8) & (hh <= 28) & (ss >= 190) & (vv >= 200)).astype(np.uint8)
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
         cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         out = []
         for c in cnts:
             bx, by, bw, bh = cv2.boundingRect(c)
             # 尺寸按 1920x1080 折算（玩家改过窗口大小：1600x900 下角标只有 35px）
-            if not (16 * sx <= bw <= 52 * sx and 16 * sy <= bh <= 52 * sy):
+            # 下限 16→26：橙色商品图标（防守行的橙汁 18x22）会被饱和度掩码扫出来，
+            # 用尺寸下限挡掉，比只靠横向阈值稳（角标最小实测 34px / 1600 宽）。
+            if not (26 * sx <= bw <= 52 * sx and 26 * sy <= bh <= 52 * sy):
                 continue
             if not (0.6 < bw / max(bh, 1) < 1.7):
                 continue
@@ -4247,6 +4380,10 @@ class AutoTask(MyBaseTask):
 
         阈值依据（1600x900 实测）：角标 y 比对应训练项行中心高 43~45px（=0.048h），
         取 0.055h（≈49.5px）刚好覆盖，又明显小于半距 54px。
+
+        横向阈值：实测角标落在 0.185~0.945w 里的**右段**，但真正能对上的集中在
+        0.847~0.966w（40 帧抽样直方图：0.9 桶 136 个、0.8 桶 6 个全是橙色商品图标）。
+        取 0.84w 挡掉图标和球场上的橙色球衣（那些都在 0.62w 左边）。
         """
         if blobs is None:
             blobs = self._badge_blobs(frame)
@@ -4258,7 +4395,7 @@ class AutoTask(MyBaseTask):
         pairs = []
         for ri, r in enumerate(rows):
             for bi, (bx, by) in enumerate(blobs):
-                if bx < 0.62 * w:
+                if bx < 0.84 * w:
                     continue
                 dy = abs(by - r["cy"])
                 if dy > dy_max:
@@ -4273,6 +4410,52 @@ class AutoTask(MyBaseTask):
             used_b.add(bi)
             out[ri] = blobs[bi]
         return out
+
+    def _skill_rows(self, items, w, min_x=0.70):
+        """右侧训练项条目（六项之一），并把被 OCR 切碎的名字拼回来。
+
+        【2026-11-29 玩家报「整个第四周都没看训练选项」】第 4 周的橙色胶囊对比度低，
+        「防守」被 OCR 切成「防」+「守」两个框（同 y、x 相差 35px，conf 都在 0.99）。
+        旧写法要求整词命中 → 六项只认到五项，防守那一项永远不参与评比，
+        相当于每次都少看一个选项。这里按「同一行 + 横向相邻 + 拼起来是训练项名」补回。
+        """
+        cand = [it for it in items if (it.get("t") or "").strip()
+                and it["cx"] / w >= min_x]
+        rows, used, seen = [], set(), set()
+        for i, it in enumerate(cand):
+            t = (it["t"] or "").replace(" ", "")
+            if t in self.SKILLS:
+                rows.append(it)
+                used.add(i)
+                seen.add(t)
+        for i, a in enumerate(cand):
+            if i in used:
+                continue
+            ba = a.get("b")
+            if ba is None:
+                continue
+            for j, b in enumerate(cand):
+                if j == i or j in used:
+                    continue
+                bb = b.get("b")
+                if bb is None:
+                    continue
+                if abs(ba.y - bb.y) > 16 or abs(ba.height - bb.height) > 16:
+                    continue
+                if bb.x < ba.x:                  # 只按「左段 + 右段」拼
+                    continue
+                if bb.x - (ba.x + ba.width) > 60:   # 中间隔着别的字，不是同一个词
+                    continue
+                merged = ((a["t"] or "") + (b["t"] or "")).replace(" ", "")
+                if merged in self.SKILLS and merged not in seen:
+                    rows.append({"t": merged,
+                                 "cx": (ba.x + bb.x + bb.width) / 2.0,
+                                 "cy": (a["cy"] + b["cy"]) / 2.0,
+                                 "b": None})
+                    seen.add(merged)
+                    used.update({i, j})
+        rows.sort(key=lambda x: x["cy"])
+        return rows
 
     def _court_names(self, items, frame):
         """球场上站着的角色名（队友 + 主力），名字是 2~5 个字的小标签。
@@ -4408,8 +4591,7 @@ class AutoTask(MyBaseTask):
         每轮都从画面上重新认「主训人员」（每个训练项都在场的名字），不写死名字。
         """
         h, w = frame.shape[:2]
-        rows = [it for it in items if it["t"] in self.SKILLS and it["cx"] / w > 0.70]
-        rows.sort(key=lambda x: x["cy"])
+        rows = self._skill_rows(items, w)
         if not rows:
             # 【2026-11-26】以前这里直接 _decide（= 点「决定」），等于蒙一项开训。
             # 页面上连六项训练项都读不全，就不该替玩家选。
@@ -4436,9 +4618,7 @@ class AutoTask(MyBaseTask):
         # 都先重取帧，最多 3 次；仍不行才降级到按默认项决定。
         def _scan(fr, its):
             bl = self._badge_blobs(fr)
-            rws = [it for it in its if it["t"] in self.SKILLS
-                   and it["cx"] / fr.shape[1] > 0.70]
-            rws.sort(key=lambda x: x["cy"])
+            rws = self._skill_rows(its, fr.shape[1])
             asg = self._badges_for_rows(fr, rws, bl)
             return bl, rws, [(rws[i], spot) for i, spot in sorted(asg.items())]
 
