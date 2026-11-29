@@ -236,6 +236,7 @@ class AutoTask(MyBaseTask):
         # 本次进店每个商品名试过几次。点开详情面板对不上名字时记为失败，试满 2 次就跳过 ——
         # 防止「白神的馈赠」这种 OCR 定位歪了的情况反复点同一张卡（2026-11-28 实测连点 4 次）。
         self.shop_tried_names = {}
+        self.shop_drag_off = False   # 新的一次进店：重新允许拖拽翻货架
         # 进店当天是星期几（1~7）：周六不囤精力药，商店页本身读不到星期X
         self.shop_weekday = None
         # 本轮主训人员（每局会换，由 _main_char_of_round 从画面上认，不写死名字）
@@ -2880,6 +2881,7 @@ class AutoTask(MyBaseTask):
                 self.shop_bought_trip = 0
                 self.shop_bought_cats = set()
                 self.shop_tried_names = {}
+                self.shop_drag_off = False   # 新的一次进店：重新允许拖拽翻货架
                 return self._shop_verdict(
                     items, True,
                     f"第 {wk} 周收尾期（第{wd_read}天）→ 固定进店，把钱花在属性上")
@@ -2904,12 +2906,14 @@ class AutoTask(MyBaseTask):
             self.shop_bought_trip = 0      # 新的一次进店，件数从 0 数
             self.shop_bought_cats = set()  # 本次进店已买过的类别（精力药只买一件）
             self.shop_tried_names = {}
+            self.shop_drag_off = False   # 新的一次进店：重新允许拖拽翻货架
             return self._shop_verdict(items, True, f"精力 {st} < {below}")
         badge = self._shop_new_badge(items, frame, shop)
         if badge:
             self.shop_bought_trip = 0
             self.shop_bought_cats = set()
             self.shop_tried_names = {}
+            self.shop_drag_off = False   # 新的一次进店：重新允许拖拽翻货架
             return self._shop_verdict(items, True, "商店图标挂着「新品上市」")
         return self._shop_verdict(items, False, f"精力 {st} ≥ {below}、图标没有「新品上市」")
 
@@ -3260,11 +3264,22 @@ class AutoTask(MyBaseTask):
         except Exception:
             return 0.0
 
+    def _shop_detail_open(self, frame):
+        """当前这帧是不是「商品详情」浮层（右侧滑出面板，底部黄色按钮写着价格）。"""
+        if frame is None:
+            return False
+        return any("购买" in (it.get("t") or "") for it in self._texts(frame))
+
     def _scroll_shelf(self, frame, direction=1, min_shift=8.0):
         """把货架滚动一屏，返回 (实际位移px, 新帧)。direction>0 = 看下面的商品。
 
         先试滚轮，位移不够就改拖拽 —— 这家店的 ScrollRect 不响应合成滚轮
         （2026-11-29 实测 3 格只有 1.6px），拖拽才动得动。
+
+        拖拽的副作用：起点落在商品卡上时会被游戏当成「点击卡片」，右侧滑出详情面板，
+        这时位移量不出来（画面被面板盖住）。处理办法是点 X 关掉再量一遍 ——
+        拖拽其实往往已经滚动了，不必重拖。同一次进店连续失败 3 次就彻底关掉拖拽
+        （2026-11-29 实跑：一个店连弹 9 次详情，光在开关面板）。
         """
         cfg = self._tuning().get("shop") or {}
         notches = max(1, int(cfg.get("wheel_notches", 6)))
@@ -3275,27 +3290,38 @@ class AutoTask(MyBaseTask):
         shift = self._shelf_shift(before, f)
         if abs(shift) >= min_shift:
             return shift, f
-        # 滚轮没拉动 → 拖拽：看下面就从下往上拖，看上面就从上往下拖
-        if direction > 0:
-            self._drag_rel(0.30, 0.78, 0.30, 0.30)
-        else:
-            self._drag_rel(0.30, 0.30, 0.30, 0.78)
-        f2 = self._frame()
-        shift2 = self._shelf_shift(before, f2)
-        if abs(shift2) < min_shift:
-            # 拖拽都没动：可能是被当成点击、弹出了商品详情页（右侧黄按钮）
-            if any("购买" in (it.get("t") or "")
-                   for it in self._texts(f2 if f2 is not None else before)):
-                self.log_info("[商店] 拖拽被当成点击弹出了商品详情 → 点右上角 X 关掉重试")
-                self.click_relative(0.91, 0.148)
-                time.sleep(0.4)
-                f3 = self._frame()
+        if getattr(self, "shop_drag_off", False):
+            return 0.0, f
+
+        fails = 0
+        while fails < 2:
+            # 拖拽：看下面就从下往上拖，看上面就从上往下拖
+            if direction > 0:
                 self._drag_rel(0.30, 0.78, 0.30, 0.30)
-                f4 = self._frame()
-                return self._shelf_shift(before, f4), f4
-        else:
-            self.log_info(f"[商店] 滚轮没拉动货架 → 改用拖拽，位移 {shift2:+.0f}px")
-        return shift2, f2
+            else:
+                self._drag_rel(0.30, 0.30, 0.30, 0.78)
+            time.sleep(0.15)
+            f2 = self._frame()
+            shift2 = self._shelf_shift(before, f2)
+            if not self._shop_detail_open(f2):
+                if abs(shift2) >= min_shift:
+                    self.log_info(f"[商店] 滚轮没拉动货架 → 改用拖拽，位移 {shift2:+.0f}px")
+                    return shift2, f2
+                fails += 1
+                continue
+            # 拖拽被当成点击 → 关掉面板，再量一次（拖拽多半已经把货架滚过去了）
+            fails += 1
+            self.log_info("[商店] 拖拽被当成点击弹出了商品详情 → 点右上角 X 关掉再量")
+            self.click_relative(0.91, 0.148)
+            time.sleep(0.4)
+            f3 = self._frame()
+            shift3 = self._shelf_shift(before, f3)
+            if abs(shift3) >= min_shift:
+                return shift3, f3
+
+        self.shop_drag_off = True
+        self.log_info("[商店] 拖拽两次都没滚出货架（只在开关商品详情）→ 本次进店只用滚轮")
+        return 0.0, self._frame()
 
     def _shop_scan(self, items, frame):
         """货架从头滚到底逐屏读，别只读第一屏。
@@ -3319,12 +3345,15 @@ class AutoTask(MyBaseTask):
         #    （2026-11-28 玩家：「白神的笔记应该在屏幕上面，没买到」）。
         for _ in range(6):
             up, f = self._scroll_shelf(frame, -1, min_shift)
-            if f is None or abs(up) < min_shift:
-                frame = f or frame
+            if f is None:
                 break
-            frame = f
+            frame = f                       # ⚠️ 不能用 `f or frame`：ndarray 没有布尔值
+            if abs(up) < min_shift:
+                break
         time.sleep(0.2)
-        f0 = self._frame() or frame
+        f0 = self._frame()
+        if f0 is None:
+            f0 = frame
         items, frame = self._texts(f0), f0
         self._shot(f0, "shop_top")
 
@@ -6308,6 +6337,7 @@ class AutoTask(MyBaseTask):
         # 本次进店每个商品名试过几次。点开详情面板对不上名字时记为失败，试满 2 次就跳过 ——
         # 防止「白神的馈赠」这种 OCR 定位歪了的情况反复点同一张卡（2026-11-28 实测连点 4 次）。
         self.shop_tried_names = {}
+        self.shop_drag_off = False   # 新的一次进店：重新允许拖拽翻货架
         # 进店当天是星期几（1~7）：周六不囤精力药，商店页本身读不到星期X
         self.shop_weekday = None
         # 本轮主训人员（每局会换，由 _main_char_of_round 从画面上认，不写死名字）

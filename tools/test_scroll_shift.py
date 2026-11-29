@@ -83,9 +83,13 @@ class Stub:
         self.drag_calls.append(a)
         return True
 
+    def click_relative(self, *a, **kw):
+        self.logs.append(f"click_relative {a}")
+
     # ---- 被测方法 ----
     _shelf_shift = AutoTask._shelf_shift
     _scroll_shelf = AutoTask._scroll_shelf
+    _shop_detail_open = AutoTask._shop_detail_open
 
 
 @case("画面真的滚了 40px → 量出 ~40px")
@@ -140,6 +144,94 @@ def _():
     s = Stub([make_frame(shift_px=1), make_frame(shift_px=1)])
     shift, _f = s._scroll_shelf(a, 1)
     assert abs(shift) < 8, f"没动却报了 {shift:.1f}px"
+
+
+class ScanStub(Stub):
+    """给 `_shop_scan` 打桩：滚动结果按脚本给，不看真图。"""
+
+    def __init__(self, shifts):
+        super().__init__([])
+        self.shifts = list(shifts)
+
+    def _tuning(self):
+        return {"shop": {"scroll_scan": True, "scan_pages": 3, "min_shift": 8}}
+
+    def _scroll_shelf(self, frame, direction=1, min_shift=8.0):
+        self.wheel_calls.append(direction)      # 借这个计数器记「滚了几次」
+        if not self.shifts:
+            return 0.0, None
+        return self.shifts.pop(0)
+
+    def _frame(self):
+        return make_frame()
+
+    def _shot(self, *a, **kw):
+        pass
+
+    def _shop_offers(self, items, frame):
+        return []
+
+    def _shop_zero_names(self, items):
+        return []
+
+    _shop_scan = AutoTask._shop_scan
+
+
+@case("_shop_scan：一帧都滚不动（返回 None）也不能崩")
+def _():
+    s = ScanStub([])
+    assert s._shop_scan([], make_frame()) == []
+
+
+@case("_shop_scan：向上滚回顶部后再逐屏下滚，全程 ndarray 不参与真假判断")
+def _():
+    # 向上：30px（真动了）→ 5px（到顶了）；向下：200px → 0px（到底了）
+    s = ScanStub([(30, make_frame()), (5, make_frame()),
+                  (200, make_frame(shift_px=200)), (0, make_frame())])
+    out = s._shop_scan([], make_frame())
+    assert out == [], out
+    assert any(d == 1 for d in s.wheel_calls), "应该尝试过往下滚"
+
+
+class DetailStub(Stub):
+    """拖拽会弹出商品详情：_texts 里带「购买」。"""
+
+    def __init__(self, frames, detail_frames=()):
+        super().__init__(frames)
+        self.detail_frames = set(id(f) for f in detail_frames)
+
+    def _texts(self, frame):
+        if frame is not None and id(frame) in self.detail_frames:
+            return [{"t": "购买"}]
+        return []
+
+
+@case("拖拽弹出详情：关掉 X 后再量，位移够就不重拖（修实跑连弹 9 次）")
+def _():
+    a = make_frame()
+    stalled = make_frame(shift_px=2)       # 滚轮后：没动
+    covered = make_frame(shift_px=200)     # 拖拽后：货架确实滚了，但被详情面板盖住
+    after = make_frame(shift_px=200)       # 关掉面板后：同一位置
+    s = DetailStub([stalled, covered, after], detail_frames=[covered])
+    shift, f = s._scroll_shelf(a, 1)
+    assert len(s.drag_calls) == 1, f"关了面板就该收工，实际拖了 {len(s.drag_calls)} 次"
+    assert abs(shift) >= 8, f"应报关面板后的真实位移，实际 {shift:.1f}"
+    assert any("关掉再量" in m for m in s.logs), s.logs
+    assert f is after
+
+
+@case("拖拽两次都只弹详情 → 关掉拖拽，本次进店只用滚轮")
+def _():
+    a = make_frame()
+    d1, d2 = make_frame(), make_frame()
+    s = DetailStub([d1, make_frame(), d2, make_frame()], detail_frames=[d1, d2])
+    shift, _f = s._scroll_shelf(a, 1)
+    assert shift == 0, shift
+    assert getattr(s, "shop_drag_off", False) is True, "两次失败后应关掉拖拽"
+    # 再滚一次：不该再拖
+    before = len(s.drag_calls)
+    s._scroll_shelf(a, 1)
+    assert len(s.drag_calls) == before, "已关掉拖拽还在拖"
 
 
 def main():
