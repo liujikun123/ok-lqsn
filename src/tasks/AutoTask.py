@@ -3272,16 +3272,31 @@ class AutoTask(MyBaseTask):
     def _shop_detail_open(self, frame):
         """当前这帧是不是「商品详情」浮层。
 
-        两个判据，缺一不可：
-        - 底部有黄色大按钮（按钮上写的是**价格数字**，不是「购买」两个字，OCR 拿不到词）；
-        - 或者文字里出现了「购买」（个别版本会写）。
-        2026-11-29 教训：只按「购买」判断 → 详情面板开着也看不出来，拖拽一直被冤枉。
+        判据：右下角有一条**又宽又扁**的黄色大按钮。按钮上写的是价格数字（不是「购买」），
+        OCR 拿不到词，只能靠色块；但货架页本身也有黄色价格胶囊、顶栏金币框，
+        所以必须卡尺寸：实测购买按钮宽 ≈ 0.24w、高 ≈ 0.08h、宽高比 ≈ 5，
+        而货架上的小黄块都又窄又小。
         """
         if frame is None:
             return False
         if any("购买" in (it.get("t") or "") for it in self._texts(frame)):
             return True
-        return self._yellow_rect_center(frame) is not None
+        h, w = frame.shape[:2]
+        y1, y2 = int(h * 0.60), int(h * 0.95)
+        x1, x2 = int(w * 0.60), int(w * 0.96)
+        sub = frame[y1:y2, x1:x2]
+        if sub.size == 0:
+            return False
+        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+        m = cv2.inRange(hsv, np.array([18, 110, 170]), np.array([38, 255, 255]))
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            bx, by, bw, bh = cv2.boundingRect(c)
+            if bw < 0.20 * w or bh < 0.040 * h:
+                continue
+            if 4.0 < bw / max(bh, 1) < 8.0 and cv2.contourArea(c) >= bw * bh * 0.60:
+                return True
+        return False
 
     def _scroll_shelf(self, frame, direction=1, min_shift=8.0, allow_drag=True):
         """把货架滚动一屏，返回 (实际位移px, 新帧)。direction>0 = 看下面的商品。
