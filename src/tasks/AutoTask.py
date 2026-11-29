@@ -3343,6 +3343,18 @@ class AutoTask(MyBaseTask):
         pages = max(1, int(cfg.get("scan_pages", 8)))
         min_shift = float(cfg.get("min_shift", 8))
 
+        # ⓪ 进店时右侧可能还挂着上次没关的商品详情（买完不退出来）。面板盖住货架右半边，
+        #    OCR 还会读到「购买」，让后面每次拖拽都被误判成「拖拽弹出了详情」
+        #    （2026-11-29 实拍 101007_shop_top.png：一进店详情就是开的）。
+        if self._shop_detail_open(frame):
+            self.log_info("[商店] 进店时右侧商品详情还开着 → 先点 X 关掉再扫货架")
+            self.click_relative(0.925, 0.163)
+            time.sleep(0.45)
+            f = self._frame()
+            if f is not None:
+                frame = f
+                items = self._texts(f)
+
         # ① 先滚回顶部。进店时货架**不一定是停在最上面**的（上次点进商品详情、
         #    或者上一次进来时滚过），如果直接往下滚，屏幕上方那半屏永远读不到
         #    （2026-11-28 玩家：「白神的笔记应该在屏幕上面，没买到」）。
