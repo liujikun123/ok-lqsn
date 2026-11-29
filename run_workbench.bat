@@ -1,8 +1,14 @@
 @echo off
-chcp 65001 >nul
+setlocal
 cd /d "%~dp0"
-rem 优先用项目自带的虚拟环境，没有就用系统 python
-set PY=..\ok-bsg\.venv\Scripts\python.exe
-if not exist "%PY%" set PY=python
+set "PY=python"
+if exist "..\ok-bsg\.venv\Scripts\python.exe" set "PY=..\ok-bsg\.venv\Scripts\python.exe"
+echo Starting workbench ... python = %PY%
 "%PY%" -m workbench
-if errorlevel 1 pause
+if errorlevel 1 goto fail
+endlocal & exit /b 0
+:fail
+echo.
+echo Launch failed, see the error above.
+pause
+endlocal & exit /b 1
