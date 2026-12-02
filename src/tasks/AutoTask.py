@@ -1935,6 +1935,56 @@ class AutoTask(MyBaseTask):
         self.click_relative(0.5, 0.5)
         return True
 
+    def _do_mvp(self, items, frame):
+        """比赛 MVP 页：正常是点「继续」推进；偶尔会抽到「庆祝方式」二选一 ——
+        左「精美的小蛋糕 精力+10」、右「夸张的横幅 获得运控上限」。
+
+        2026-12-02 11:16 实测：这页没有主按钮，旧逻辑点屏幕中间 → 正好点在
+        对话框空白上，连点 15 步画面不动，整轮停机（截图
+        screenshots/auto/111631_stuck_273.png：两个黄横幅并排、文字在横幅下半部）。
+
+        选哪个**不另开一套顺序**：一律走 `event.priority`
+        （笔记 > 技能 > 精力 > 属性 > 零用钱），只有精力已经满了才跳过精力档
+        —— 跟 `_rank_options` 同一份规则。
+        """
+        h = frame.shape[0] if frame is not None else 0
+        w = frame.shape[1] if frame is not None else 0
+        if h and w:
+            low = [it for it in items
+                   if it["cy"] / h > 0.72 and "/" not in (it.get("t") or "")]
+            if len(low) >= 2:
+                # 并排两个横幅：按画面中线分左右两列，一列的文字拼成一串再判档
+                cols = {0: [], 1: []}
+                for it in low:
+                    cols[0 if it["cx"] < w / 2 else 1].append(it)
+                pills = []
+                for g in cols.values():
+                    if not g:
+                        continue
+                    g.sort(key=lambda x: x["cy"])
+                    pills.append({"t": " ".join(x["t"] for x in g),
+                                  "cx": sum(x["cx"] for x in g) / len(g),
+                                  "cy": sum(x["cy"] for x in g) / len(g),
+                                  "b": g[-1]["b"]})
+                if len(pills) >= 2:
+                    cfg = self._event_cfg()
+                    prio = [str(x) for x in (cfg.get("priority") or
+                                             ["笔记", "技能", "精力", "属性", "零用钱"])]
+                    gap = self._gap()
+                    for name in prio:
+                        if name == "精力" and gap <= 0:
+                            continue          # 精力已满：+10 也是溢出，往下看
+                        kws = self._keywords(name)
+                        for p in pills:
+                            if any(k in p["t"] for k in kws):
+                                self._click_item(
+                                    p, f"[比赛MVP-庆祝方式 {name}优先]「{p['t']}」")
+                                return True
+                    p = max(pills, key=lambda x: x["cx"])   # 认不出 → 最右
+                    self._click_item(p, f"[比赛MVP-庆祝方式 认不出→最右]「{p['t']}」")
+                    return True
+        return self._do_next("比赛MVP")(items, frame)
+
     def _do_choice(self, items, frame):
         """居中竖排选项页：**按内容优先级选**，不按位置轮。
 
@@ -7167,7 +7217,7 @@ class AutoTask(MyBaseTask):
             elif page == "选项":
                 self._do_choice(items, frame)
             elif page == "比赛MVP":
-                self._do_next("比赛MVP")(items, frame)
+                self._do_mvp(items, frame)
             elif page == "结算":
                 self._do_next("结算")(items, frame)
             elif page == "目标达成":
