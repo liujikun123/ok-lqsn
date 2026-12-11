@@ -253,6 +253,7 @@ class AutoTask(MyBaseTask):
         self.saw_training = False
         self.phase = PHASE_HALL
         self.choice_idx = 0
+        self.choice_nochange = 0      # 选项页点了没反应的连续次数（到 6 停机报人工）
         self.stamina_refills = 0
         self.stamina_misses = 0
 
@@ -734,16 +735,30 @@ class AutoTask(MyBaseTask):
             self.log_warning(f"拖拽失败：{e}")
             return False
 
-    def _click_item(self, it, why=""):
+    def _item_landing(self, it):
+        """算一个文字框的**真实落点**（= box 中心），供日志和点击共用。
 
-        """点一个文字框：坐标计算交给框架 click_box（它内部会调我们的 click 覆盖层）。"""
-        self.log_info(f"点击「{it['t']}」@({int(it['cx'])},{int(it['cy'])}) {why}")
+        2026-12-09 玩家要求根治「日志写的和真正点的不是一回事」：
+        以前日志打 it['cx'],it['cy']（OCR 文字框中心），点击却走
+        click_box(b, 0.5, 0.5)（box 中心 + 随机抖动），两条路径各算各的，
+        日志不可信。现在统一从这里出落点，日志和点击用同一个值。
+        """
         b = it.get("b")
         if b is not None:
-            # after_sleep=0：节奏仍由下面的 sleep 显式控制（和改造前一致）
-            self.click_box(b, relative_x=0.5, relative_y=0.5, after_sleep=0)
-        else:
-            self.click(it["cx"], it["cy"])
+            return b.x + b.width * 0.5, b.y + b.height * 0.5
+        return it["cx"], it["cy"]
+
+    def _click_item(self, it, why="", spot=None):
+        """点一个文字框：日志与点击用同一落点（spot 或 box 中心）。
+
+        after_sleep=0：节奏由调用方的 sleep 显式控制（和改造前一致）。
+        """
+        x, y = spot if spot is not None else self._item_landing(it)
+        note = ""
+        if abs(x - it["cx"]) + abs(y - it["cy"]) > 6:
+            note = f" [文字框中心({int(it['cx'])},{int(it['cy'])})]"
+        self.log_info(f"点击「{it['t']}」@({int(x)},{int(y)}) {why}{note}")
+        self.click(x, y)
 
     def _btn_center(self, frame, it, reach=0.28):
         """在文字附近找**按钮实体矩形**，返回它的中心；找不到返回 None。
@@ -1060,7 +1075,12 @@ class AutoTask(MyBaseTask):
         # 2026-11-23：宽度差原来卡在 2.0，把「模拟软件而已…(764px) / 不许她们乱来(320px)」
         # 这种一长一短的剧情二选一全排除了 —— 连续 15 步点「跳过」无效，整轮退出。
         # 剧情选项本来就是长短句，胶囊选项（集训事件）才宽度接近，所以放宽到 3.0。
-        if max(widths) > min(widths) * 3.0:
+        # 2026-12-05 实测再放宽到 5.0：集训事件「一整套测绘工具(305px) /
+        # 带保暖功能的特攻服(400px) / 金钱(100px)」，比值 4.0 仍被 3.0 判废，
+        # 于是连续 15 步点右上角「跳过」（这页点了没反应）整轮退出（截图
+        # screenshots/auto/075645_stuck_147.png）。水印「See you」已由上面的
+        # 纯英文过滤挡掉，不再靠宽度比，放宽不会把它收进来。
+        if max(widths) > min(widths) * 5.0:
             return []
         out.sort(key=lambda x: x["cy"])
         return out
@@ -1986,12 +2006,15 @@ class AutoTask(MyBaseTask):
         return self._do_next("比赛MVP")(items, frame)
 
     def _do_choice(self, items, frame):
-        """居中竖排选项页：**按内容优先级选**，不按位置轮。
+        """居中竖排选项页：**按内容优先级选第一名**，不往下降级。
 
-        玩家 2026-11-28：「现在这页是 精力恢复 / 属性上限 / 资金援助 三选一，
-        就按我们那些优先级来选，不是默认第一个」。
-        以前是 `choice_idx` 从上往下轮着点 —— 等于永远先选最上面那个。
-        现在先排序再点；同一页点了没反应（下一帧还停在这一页）才降级到下一名。
+        玩家 2026-11-28：「三选一就按优先级选，不是默认第一个」——先排序再点。
+        玩家 2026-12-09：① 日志里的坐标要和真正点的位置一致（见 `_item_landing`）；
+          ② 关掉 `choice_idx` 自动降级 —— 点了第一名没反应就停下报人工，
+             不再偷偷往下点第二名，免得"日志说选第一项、实际走了第二项"。
+        点后抓帧验证画面确实变了；没变累计 `choice_nochange`，到阈值停机。
+
+        （旧 `choice_idx` 轮替字段保留兼容其它页的重置调用，这里不再用它。）
         """
         self._shot(frame, "choice") if frame is not None else None
         pills = self._pills(items, frame)
@@ -2000,14 +2023,30 @@ class AutoTask(MyBaseTask):
             if self._do_pick_by_boxes(frame, tag="选项"):
                 return True
             return self._do_story(items, frame)
-        ranked = self._rank_options(pills)
-        idx = min(self.choice_idx, len(ranked) - 1)   # 上一名点了没反应 → 换下一名
-        it, why = ranked[idx]
-        self.choice_idx = idx + 1
-        self._click_item(it, f"[选项 {idx + 1}/{len(ranked)} {why}]「{it['t']}」")
+        ranked = self._rank_options(pills, frame)
+        it, why = ranked[0]                      # 永远点排名第一，不降级
+        base = frame.copy() if frame is not None else None
+        self._click_item(it, f"[选项 1/{len(ranked)} {why}]「{it['t']}」")
+        # 点后验结果：确认这一页真的过去了，而不是"日志记了、游戏没动"
+        self.sleep(0.7)
+        f2 = self._frame()
+        if base is not None and f2 is not None:
+            d = self._frame_diff(base, f2)
+            if d >= 1.2:
+                self.choice_nochange = 0
+                self.log_info(f"[选项] 点「{it['t']}」→ 画面变化 {d:.1f}%，已过去")
+            else:
+                self.choice_nochange = getattr(self, "choice_nochange", 0) + 1
+                self.log_warning(f"[选项] 点「{it['t']}」画面没变({d:.1f}%) "
+                                 f"{self.choice_nochange}/6，不降级、仍点第一名")
+                if self.choice_nochange >= 6:
+                    p = self._shot(f2, f"choice_stuck_{self.choice_nochange}")
+                    self.log_error(f"[选项] 连续 {self.choice_nochange} 次点第一名都推不动，"
+                                   f"暂停等人工。截图: {p}", notify=True)
+                    self.choice_nochange = 0
         return True
 
-    def _rank_options(self, pills):
+    def _rank_options(self, pills, frame=None):
         """把一页选项按收益从高到低排好，每项附一句人话理由。
 
         只有一份优先级：`event.priority`（笔记 > 技能 > 精力 > 属性 > 零用钱）。
@@ -2055,7 +2094,10 @@ class AutoTask(MyBaseTask):
             return [(p, f"{prio[rank(p)]}优先" if rank(p) < len(prio) else "认不出")
                     for p in ranked]
 
-        # ③ 什么都认不出 → 位置（竖排最上 / 横排最右）
+        # ② 什么都认不出 → 位置（竖排最上 / 横排最右）
+        #    2026-12-09 玩家定：这种「都认不出档位」的页统一按位置，竖排选最上。
+        #    曾短暂加过「非白底优先」颜色判据，实跑确认按位置选最上就已稳定选中
+        #    蓝底「陪她一起去潜水体验馆看看」，颜色判据多余且复杂，已撤销。
         h = max(p["cy"] for p in pills) - min(p["cy"] for p in pills)
         w = max(p["cx"] for p in pills) - min(p["cx"] for p in pills)
         horiz = w > h * 2
@@ -6557,6 +6599,7 @@ class AutoTask(MyBaseTask):
         self.saw_training = False
         self.phase = PHASE_HALL            # 显式阶段；断点恢复时会被 _load_state 覆盖
         self.choice_idx = 0
+        self.choice_nochange = 0
         self.stamina_refills = 0
         self.stamina_misses = 0
 
