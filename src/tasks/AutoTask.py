@@ -2509,6 +2509,27 @@ class AutoTask(MyBaseTask):
 
         return handler
 
+    def _card_gold_ratio(self, frame, cx):
+        """候选卡卡面上半部的金黄色占比。
+
+        玩家 2026-12-12：「比赛后三选一技能，先选金色技能」。
+        金色卡整块卡面上半部是橙黄渐变，普通卡是蓝白。实测（1936x1119 截图，
+        见 logs/survey_cardtry.png 全金 / survey_cardsel.png 全蓝）：
+          金色卡 cx 条带(y 0.22~0.40h, x±0.09w) 金色占比 ≈0.86
+          普通卡 同区域 ≈0.02
+        HSV 阈值 (10,80,100)~(45,255,255)，与器材页金色判据一致。
+        """
+        h, w = frame.shape[:2]
+        x0 = max(int(cx - 0.09 * w), 0)
+        x1 = min(int(cx + 0.09 * w), w)
+        y0, y1 = int(0.22 * h), int(0.40 * h)
+        if x1 <= x0 or y1 <= y0:
+            return 0.0
+        roi = frame[y0:y1, x0:x1]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, (10, 80, 100), (45, 255, 255))
+        return float(mask.mean()) / 255.0
+
     def _do_action_card(self, items, frame):
         """得分行为卡：**必须先选卡**，没选卡时「确定」是灰的，点了没反应。
 
@@ -2553,15 +2574,29 @@ class AutoTask(MyBaseTask):
             self.click_relative(0.5, 0.5)
             return True
         # 行为卡偏好读 strategy.yaml → behavior_card.prefer（P2 前写死在这里）
+        bc = self._tuning().get("behavior_card") or {}
         prefer = [str(x) for x in (
-            (self._tuning().get("behavior_card") or {}).get("prefer")
-            or ["无惧重围", "看破擅长", "看破", "得分手"])]
-        best = None
-        for p in prefer:
-            best = next((c for c in cards if p in c["t"]), None)
-            if best:
-                break
-        best = best or cards[-1]
+            bc.get("prefer") or ["无惧重围", "看破擅长", "看破", "得分手"])]
+        gold_th = float(bc.get("gold_threshold") or 0.5)
+        # 玩家 2026-12-12：比赛后三选一技能，**先选金色卡面**。
+        # 判据：卡面上半部金黄色占比（金色≈0.86 / 普通≈0.02，阈值 0.5）。
+        # 金色卡之间再按 prefer 关键词排；一张金色都没有才退回纯 prefer。
+        gold_cards, plain_cards = [], []
+        for c in cards:
+            ratio = self._card_gold_ratio(frame, c["cx"])
+            self.log_info(f"行为卡候选「{c['t']}」@cx={int(c['cx'])} 金色占比 {ratio:.2f}")
+            (gold_cards if ratio >= gold_th else plain_cards).append(c)
+        pool = gold_cards or plain_cards
+
+        def _prefer_rank(c):
+            for i, p in enumerate(prefer):
+                if p in c["t"]:
+                    return i
+            return len(prefer)
+
+        best = min(pool, key=_prefer_rank)
+        self.log_info(f"行为卡选择：金色 {len(gold_cards)} 张 / 普通 {len(plain_cards)} 张 → "
+                      f"选「{best['t']}」")
         # 注意：OCR 读到的是卡片上的「名称标签」（约在卡面图下方，y≈0.46h），标签本身点不动。
         # 2026-11-23 15:41 实跑修正：旧代码往下偏移(y+0.2h≈0.66h)点到了卡片下方空白，
         # 连点 15 次没反应；真正的卡面图在标签**上方**（y≈0.25h），往上偏移才选中。
@@ -3844,6 +3879,28 @@ class AutoTask(MyBaseTask):
                     best = o
         return best
 
+    def _shop_free_name_offer(self, items, name):
+        """0 元馈赠兜底：在当前这一帧的 OCR 文本里**只按名字**找那张卡。
+
+        玩家 2026-12-14 抽查：第 6 周 0 元「白神的笔记」进了购买名单却没买。
+        根因是这类白送商品名字不在 SHOP_CATS 里，全靠 `_shop_price()==0` 才归成 free；
+        购买阶段重新抓帧时价格 OCR 常读成 None → `_shop_offers` 把它当 other 丢掉
+        → `_shop_match` 找不到 → 跳过它买了下一件 → 漏买（本批 47 次进店漏 5 次）。
+        这里对名单里 kind=free 的商品，价格读丢也按名字把它定位回来。
+        """
+        # OCR 常把「白神」读成「自神」（实跑出现过「自神的训练手册」），统一一下
+        core = self._shop_core(name).replace("自神", "白神")
+        if len(core) < 2:
+            return None
+        for it in items or []:
+            t = (it.get("t") or "").strip()
+            if not t or len(t) < 2 or any(k in t for k in self.SHOP_NON_ITEM):
+                continue
+            tc = self._shop_core(t).replace("自神", "白神")
+            if tc == core or (len(tc) >= 2 and len(core) >= 2 and (tc in core or core in tc)):
+                return {"name": name, "kind": "free", "price": 0, "item": it}
+        return None
+
     def _shop_buy_step(self):
         """按名单买**一件**（一个 step 只买一件，浮层/动画期间不硬买）。
 
@@ -3854,8 +3911,16 @@ class AutoTask(MyBaseTask):
         offers_now, frame = self._shop_screen()
         if frame is None:
             return False
+        # 0 元馈赠价格 OCR 常读丢 → offers 里没有它；按名字在当前帧文本里兜底找一次
+        free_items = self._texts(frame) if any(
+            (o.get("kind") == "free" and self._shop_match(offers_now, o["name"]) is None)
+            for o in todo) else None
         for i, o in enumerate(todo):
             hit = self._shop_match(offers_now, o["name"])
+            if hit is None and o.get("kind") == "free" and free_items is not None:
+                hit = self._shop_free_name_offer(free_items, o["name"])
+                if hit is not None:
+                    self.log_info(f"[商店] 0 元「{o['name']}」本帧价格读丢，按名字定位救回")
             if hit is not None:
                 todo.pop(i)
                 return self._shop_try_buy(o, o.get("why") or "list", hit)
