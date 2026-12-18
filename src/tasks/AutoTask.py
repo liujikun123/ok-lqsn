@@ -1130,6 +1130,31 @@ class AutoTask(MyBaseTask):
         except Exception:
             return 0
 
+    def _is_bonus_celebration(self, frame):
+        """是否「球星卡/器材初始加成!!」「战胜XX学园」这类**初始加成庆祝过场**。
+
+        2026-12-18 误暂停根因：这类过场右侧竖排一堆带 A/S 等级牌的卡 + 半透明
+        人物立绘，被 12.2 的 `_right_card_count>=2` 兜底认成「选择队友」，找不到
+        黄色「下一步」→ confirm_gray 累计 3 次 → 弹窗「配队没满，已暂停」。每轮
+        新周目开头都会出现，所以连续两轮都卡在同一处。它其实是点一下就过的过场。
+
+        硬指纹：**画面中上部有一条橙黄描边的大标题横幅**（白字 + 橙黄立体描边），
+        真选人页那块区域是浅蓝/白背景，没有这种横幅。实测 1600x900 下：
+          真选人页 y3%~17% x25%~75% 橙黄高饱和占比 ≈ 0.003；
+          球星卡/器材初始加成过场 ≈ 0.16；战胜XX学园过场 ≈ 0.42。
+        取 0.08 为阈值，稳稳分开（2026-12-18 用 17 张存档截图验证）。
+        """
+        if frame is None:
+            return False
+        try:
+            h, w = frame.shape[:2]
+            hsv = cv2.cvtColor(frame[int(h * 0.03):int(h * 0.17),
+                                     int(w * 0.25):int(w * 0.75)], cv2.COLOR_BGR2HSV)
+            m = cv2.inRange(hsv, np.array([5, 150, 150]), np.array([35, 255, 255]))
+            return m.mean() / 255 >= 0.08
+        except Exception:
+            return False
+
     def _has_dialog_arrow(self, frame):
         """右下角白色倒三角▼ —— 剧情对话「点一下继续」的标记。
 
@@ -1685,6 +1710,13 @@ class AutoTask(MyBaseTask):
         #      这类弹窗只是提示，不影响行动；有训练/休息/商店中≥2个按钮就按每日页点。
         if has("附加赛目标") and sum(1 for w in ("训练", "休息", "商店") if has(w)) >= 2:
             return "每日页"
+        # 12.19 初始加成庆祝过场（2026-12-18 误暂停根因）：右侧一堆带等级牌的卡
+        #      + 半透明立绘，会被下面的 12.2 当成选人页 → 找不到黄色下一步 → 连续
+        #      3 次 confirm_gray → 误弹「配队没满，已暂停」。它其实是点一下就过的
+        #      过场，顶部有橙黄描边大横幅（球星卡/器材初始加成、战胜XX学园）。
+        #      必须在 12.2 之前拦掉，归到「点击继续」类。
+        if self._is_bonus_celebration(frame):
+            return "点击继续"
         # 12.2 视觉兜底：OCR 一个字都没认全，但右侧有 ≥2 张带等级牌的成员卡
         #      → 这是选人页（选择队友/额外队友）。纯靠 OCR 时这类页常被漏读成未知，
         #      白点中间空转；用画面硬特征补上（2026-11-23 玩家要求 OCR 之外加视觉信号）。
@@ -2587,6 +2619,17 @@ class AutoTask(MyBaseTask):
             self.log_info(f"行为卡候选「{c['t']}」@cx={int(c['cx'])} 金色占比 {ratio:.2f}")
             (gold_cards if ratio >= gold_th else plain_cards).append(c)
         pool = gold_cards or plain_cards
+
+        # 2026-12-15 玩家：金色卡之间「优先不要加威力的」（进攻技卡威力提升 / 防守速卡威力提升）。
+        # 只在金色池里过滤：池里有非威力卡时把威力卡踢掉；全是威力卡就别踢（否则空池）。
+        # 非金色池不过滤，保持老行为。
+        avoid = [str(x) for x in (bc.get("avoid_keywords") or [])]
+        if gold_cards and avoid:
+            non_avoid = [c for c in gold_cards if not any(k in c["t"] for k in avoid)]
+            if non_avoid:
+                self.log_info(f"金色卡里有非威力项，排除威力提升卡："
+                              f"{[c['t'] for c in gold_cards if c not in non_avoid]}")
+                pool = non_avoid
 
         def _prefer_rank(c):
             for i, p in enumerate(prefer):
@@ -5158,11 +5201,14 @@ class AutoTask(MyBaseTask):
             mgr_hit = sorted(real & mgr_names)
             mgr_txt = f" 经理{mgr_hit}×{mgr_w}" if mgr_hit else ""
             d["score"] = self._score_item(sorted(real), d["level"], d["pct"], cfg,
-                                          d.get("equips"))
+                                          d.get("equips"), skill=d["row"]["t"])
             eq = d.get("equips") or []
+            sw = cfg.get("skill_weight") or {}
+            sm = float(sw.get(d["row"]["t"], 1.0))
+            skill_txt = f" 角色权重×{sm:g}" if sm != 1.0 else ""
             self.log_info(f"「{d['row']['t']}」{d['level'] or '?'} 失败率={d['pct']}% "
-                          f"队友{d['mates']}{sorted(real)}{mgr_txt} 器材{len(eq)}{eq} "
-                          f"→ 得分 {d['score']:.2f}")
+                          f"队友{d['mates']}{sorted(real)}{mgr_txt} 器材{len(eq)}{eq}"
+                          f"{skill_txt} → 得分 {d['score']:.2f}")
 
         # ===== 意识加权 = 精力泵（玩家 2026-11-23）=====
         # 意识训练**不消耗精力、反而小幅回精力**，而且是所有训练项里成功率最高的。
@@ -5726,8 +5772,8 @@ class AutoTask(MyBaseTask):
         self.log_info(f"精力 {st_now} < {low} → 「{target}」加权 +{boost:g}"
                       f"（不耗精力、小幅回精力、成功率最高）")
 
-    def _score_item(self, mates, level, pct, cfg, equips=None):
-        """训练项打分 = 出场队友数，再按失败率打折。
+    def _score_item(self, mates, level, pct, cfg, equips=None, skill=None):
+        """训练项打分 = 出场队友数 + 器材，再按失败率打折，最后乘角色权重。
 
         2026-11-23 玩家口径（当次确定）：
           - **训练项等级不计分**（Lv.1/Lv.2/MAX 三档全部当 0），只是照旧读出来打在日志里，
@@ -5783,6 +5829,13 @@ class AutoTask(MyBaseTask):
         if pct:
             keep = max(0.0, 1.0 - float(pct) / 100.0 * float(cfg.get("fail_weight", 1.0)))
             base *= keep
+        # 角色（训练项）额外权重：2026-12-15 玩家换队伍后，弹跳/防守各 ×1.5。
+        # 按训练项名匹配，命中才乘；没列出的项或没传 skill 名 = ×1.0（行为不变）。
+        if skill:
+            sw = cfg.get("skill_weight") or {}
+            mult = float(sw.get(skill, 1.0))
+            if mult != 1.0:
+                base *= mult
         return base
 
     def _tuning(self):
