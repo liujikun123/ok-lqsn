@@ -7286,6 +7286,7 @@ class AutoTask(MyBaseTask):
             same_count = same_count + 1 if page == last_page else 0
             if same_count == 0:
                 self._stuck_tried = False   # 换页了就重置「卡死救过没」
+                self._stuck_rounds = 0      # 2026-12-19：换页也重置累计卡死轮数
             week, day = self._read_week(items)
             where = f"第{week}周 星期{day}" if week else ""
             self.log_info(f"--- 第 {step} 步 | 页面：{page} {where} | 精力 {self.stamina}/{self.stamina_max} "
@@ -7546,14 +7547,39 @@ class AutoTask(MyBaseTask):
                                  f"强制把游戏窗口拉到前台再试（点击可能被丢弃）")
                 self._force_visible()
             if same_count >= 15:
-                # 先别急着停：让通用推进器（OCR 按钮 → 色块按钮 → ESC/右上X/中间，
-                # 每次都验证画面变化）试一轮。已知页也可能因为弹窗叠层而推不动，
-                # 这一层是「别一遇到没见过的叠层就断掉整轮」的兜底。
+                # 2026-12-19 实跑教训：确认编队页开训按钮连点 2394 步、空转 1h13m 才停。
+                # 根因有两层：
+                #  1) 通用推进器推不动时返回 True（"下一步重试"），主循环就 same_count=0
+                #     + continue，于是每 15 步重来一次，永远走不到下面的停机分支；
+                #  2) 没有"同一页累计卡了几轮"的硬上限。
+                # 现在加累计轮数 _stuck_rounds：同一页每触发一次 15 步就 +1，换页才清零；
+                # 到上限（默认 3 轮 ≈ 45~90s）直接停机，不再无限重试。
+                rounds = getattr(self, "_stuck_rounds", 0) + 1
+                self._stuck_rounds = rounds
+                hard_limit = int((self._tuning().get("unknown") or {}).get("stuck_round_limit") or 3)
+                # 确认编队页特殊处理：队伍已满但开训按钮点了没反应（非配队/非精力问题），
+                # 第一轮换个思路——点弹窗右上角 X 退出编队页，让流程重新选人再开训。
+                if page == "确认编队" and rounds == 1:
+                    self.log_warning("确认编队页开训按钮无响应（队伍满员、精力足够）→ "
+                                     "点弹窗 X 退出，重新走选人流程")
+                    self._click_close_x(frame)
+                    same_count = 0
+                    self._stuck_tried = False
+                    self.sleep(wait)
+                    continue
+                if rounds >= hard_limit:
+                    self.log_error(f"页面「{page}」连续卡住 {rounds} 轮（约 {15 * rounds} 步）"
+                                   f"仍无变化，停机等人工（不再无限重试）", notify=True)
+                    self._shot(frame, f"stuck_{step}")
+                    break
+                # 中间轮：让通用推进器试一轮（OCR 按钮 → 色块 → ESC/右上X/右下角）。
                 if not getattr(self, "_stuck_tried", False):
                     self._stuck_tried = True
-                    self.log_warning(f"页面「{page}」连续 {same_count} 步没变化 → "
+                    self.log_warning(f"页面「{page}」连续 {same_count} 步没变化（第 {rounds} 轮）→ "
                                      f"先交给通用推进器试一次")
                     if self._advance_generic(items, frame, page) is not None:
+                        # 关键：不再无条件 same_count=0 后无限重来；here 只重置步数，
+                        # 但 _stuck_rounds 保留，累计到上限就停机。
                         same_count = 0
                         self.sleep(wait)
                         continue
