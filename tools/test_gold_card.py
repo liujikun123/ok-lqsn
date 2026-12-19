@@ -58,14 +58,15 @@ def check_ratio():
 class Stub:
     _do_action_card = AutoTask._do_action_card
 
-    def __init__(self, ratios):
+    def __init__(self, ratios, avoid=None):
         self.ratios = ratios   # cx -> gold ratio
         self.picked_x = None
         self.card_pick_pending = False
+        self.avoid = avoid if avoid is not None else ["威力"]
 
     def _tuning(self):
         return {"behavior_card": {"prefer": ["无惧重围", "看破擅长", "看破", "得分手"],
-                                  "gold_threshold": 0.5}}
+                                  "gold_threshold": 0.5, "avoid_keywords": self.avoid}}
 
     def _card_gold_ratio(self, frame, cx):
         # cx 可能是 float，取最近整数键
@@ -107,8 +108,31 @@ def check_pick():
     return good and good2
 
 
+def check_avoid_power():
+    print("--- 金色卡之间：优先不要威力提升 ---")
+    import numpy as np
+    frame = np.zeros((1119, 1936, 3), dtype=np.uint8)
+    # 三张全金：cx=300「进攻技卡威力提升」/ cx=968「看破擅长」(prefer命中) / cx=1600「角色」
+    # 期望：排除威力后，命中 prefer 的「看破擅长」胜出（x=968）。
+    items = [T("进攻技卡威力提升", 300, 496), T("看破擅长", 968, 496), T("角色", 1600, 496)]
+    stub = Stub({300: 0.82, 968: 0.81, 1600: 0.80})
+    stub._do_action_card(items, frame)
+    good = stub.picked_x == 968
+    print(f"{'PASS' if good else 'FAIL'} 全金时排除威力，选中 x={stub.picked_x}（期望 968=「看破擅长」非威力）")
+
+    # 全金且全都威力：不该把池子踢空，按 prefer/首个选。
+    items2 = [T("进攻技卡威力提升", 300, 496), T("防守速卡威力提升", 968, 496)]
+    stub2 = Stub({300: 0.82, 968: 0.81})
+    stub2._do_action_card(items2, frame)
+    good2 = stub2.picked_x in (300, 968)
+    print(f"{'PASS' if good2 else 'FAIL'} 全金全威力时仍能选中 x={stub2.picked_x}（不空池）")
+    return good and good2
+
+
 if __name__ == "__main__":
     a = check_ratio()
     b = check_pick()
-    print("\nRESULT:", "PASS" if (a and b) else "FAIL")
-    sys.exit(0 if (a and b) else 1)
+    c = check_avoid_power()
+    ok = a and b and c
+    print("\nRESULT:", "PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)

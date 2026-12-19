@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -21,6 +22,12 @@ from workbench import runner as R
 from workbench.settings_ui import SettingsPanel
 
 ROOT = R.project_root()
+
+# CLI 控制通道：外部写命令文件，工作台轮询执行后回写结果。
+# 这样脚本/Agent 不用去点界面坐标，也不用抢窗口焦点。
+CLI_DIR = os.path.join(ROOT, ".state", "cli")
+CLI_CMD = os.path.join(CLI_DIR, "command.json")
+CLI_RESULT = os.path.join(CLI_DIR, "result.json")
 
 ACCENT = "#2f6fed"
 BG = "#f5f6f8"
@@ -124,6 +131,12 @@ class Workbench(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh_game_state)
         self.timer.start(3000)
+
+        # CLI 控制通道：每 400ms 看一眼有没有外部命令
+        self._cli_timer = QTimer(self)
+        self._cli_timer.timeout.connect(self._poll_cli)
+        self._cli_timer.start(400)
+        self._cli_seen = ""
 
     # ------------------------------------------------------------ 界面
     def _build(self) -> None:
@@ -598,6 +611,71 @@ class Workbench(QMainWindow):
         if not self.runner.busy():
             self.statusBar().showMessage(
                 f"空闲 · 游戏{'运行中' if run else '未启动'} · 窗口{wdetail}")
+
+    # ------------------------------------------------------------ CLI 控制通道
+    def _poll_cli(self) -> None:
+        """轮询 .state/cli/command.json 执行外部命令，结果写回 result.json。
+
+        命令格式：{"cmd": "train|stop|status|...", "id": "唯一串"}
+        结果格式：{"id": "...", "ok": bool, "msg": "...", "state": "..."}
+        """
+        try:
+            if not os.path.exists(CLI_CMD):
+                return
+            with open(CLI_CMD, encoding="utf-8") as f:
+                req = json.load(f)
+        except Exception:
+            return
+        rid = str(req.get("id", ""))
+        if not rid or rid == self._cli_seen:
+            return
+        cmd = str(req.get("cmd", ""))
+        self._cli_seen = rid
+        ok, msg = True, ""
+        try:
+            if cmd == "train":
+                # 复用按钮逻辑，但跳过会弹窗的交互（CLI 无人值守）
+                ok, msg = self._cli_train()
+            elif cmd == "stop":
+                if self.runner.busy():
+                    self.runner.stop()
+                    msg = "已发送停止"
+                else:
+                    ok, msg = False, "当前没有任务在跑"
+            elif cmd == "status":
+                msg = "running" if self.runner.busy() else "idle"
+            elif cmd == "focus":
+                self.showNormal()
+                self.raise_()
+                self.activateWindow()
+                msg = "工作台已置前"
+            else:
+                ok, msg = False, f"未知命令：{cmd}"
+        except Exception as e:
+            ok, msg = False, f"执行命令出错：{e}"
+        result = {"id": rid, "ok": ok, "msg": msg,
+                  "state": "running" if self.runner.busy() else "idle",
+                  "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        try:
+            os.makedirs(CLI_DIR, exist_ok=True)
+            tmp = CLI_RESULT + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(result, f, ensure_ascii=False)
+            os.replace(tmp, CLI_RESULT)
+        except Exception:
+            pass
+
+    def _cli_train(self) -> tuple[bool, str]:
+        """CLI 版「只跑训练」：不弹任何对话框，按文件现有配置直接跑。"""
+        if self.runner.busy():
+            return False, "已有任务在跑，先 stop"
+        run, detail = R.game_running(ROOT)
+        if not run:
+            return False, f"游戏未运行（{detail}），CLI 不自动启动游戏"
+        args = ["-m", "ok", "run_task", "-c", self.task.get("config", "src.config:config"),
+                self.task.get("name", "AutoTask")]
+        self.runner.run(args, "自动训练")
+        return True, f"训练已启动（游戏 {detail}）"
 
     # ------------------------------------------------------------ 动作
     def _guard(self) -> bool:

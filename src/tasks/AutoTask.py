@@ -6023,7 +6023,41 @@ class AutoTask(MyBaseTask):
         for it in items:
             if "消耗" in it["t"] or "确定要继续" in it["t"]:
                 self.log_warning(f"开打前提示：{it['t']}")
+        # 2026-12-19：开训按钮点不动的真相——游戏弹「注册球员数量上限，无法进行新的训练」。
+        # 这条 toast 一闪即逝，OCR 偶尔才读到；读到就明确报错停机，别再盲点按钮空转。
+        if self._roster_full_hint(items):
+            self._stop_roster_full(frame)
+            return None
         return self._click_confirm(items, frame)
+
+    @staticmethod
+    def _roster_full_hint(items) -> bool:
+        """OCR 里有没有「注册球员数量上限 / 无法进行新的训练」这类拒训提示。
+
+        实测（2026-12-19）这条 toast 半透明、一闪即逝，OCR 多数时候读不到，
+        所以主判据是「点了开训仍卡在确认编队」的行为判定；这里只作能读到时的锦上添花。
+        用词收窄，避免和训练结束页的「注册球员」球员卡误伤。
+        """
+        kws = ("球员数量上限", "无法进行新的训练", "注册球员已满", "注册上限")
+        for it in items or []:
+            t = str(it.get("t") or "")
+            if any(k in t for k in kws):
+                return True
+        return False
+
+    def _stop_roster_full(self, frame=None) -> None:
+        """球员注册数满导致开训被拒 → 截图 + 桌面弹窗 + 明确报错 + 停机。"""
+        if frame is not None:
+            self._shot(frame, "roster_full")
+        self.log_error(
+            "游戏提示「注册球员数量上限，无法进行新的训练」→ 开训被游戏拒绝，已停下。"
+            "需要去游戏里解约/清理注册球员腾出名額再重跑（不是脚本或坐标问题）",
+            notify=True)
+        self._alert_popup(
+            "篮球少女：注册球员已满，无法训练",
+            "点「开始训练」时游戏提示「注册球员数量上限，无法进行新的训练」。\n\n"
+            "这是游戏本身的人数上限，不是脚本点错——所以按钮怎么点都没反应。\n\n"
+            "请手动进游戏解约/清理几名注册球员，腾出名额后重新运行训练。")
 
     def _yellow_options(self, frame, items):
         """底部一排黄色选项按钮（随机事件的三选一）。必须同水平线 ≥2 个才算。"""
@@ -7299,8 +7333,8 @@ class AutoTask(MyBaseTask):
             # 而退回 —— 等于永远买不到。11-24、11-25 各出现过一次，两次都被这么放掉。
             # 是否真的拿到，只由真正买成功的那一刻决定（见 _do_egg_machine 末尾）。
 
-            # 局外体力不足弹窗：绝不点「购买」，直接取消
             joined = " ".join(i["t"] for i in items)
+            # 局外体力不足弹窗：绝不点「购买」，直接取消
             if self._is_buy_popup(page, items):
                 it = self._find(items, ["取消", "关闭", "稍后"])
                 if it:
@@ -7557,16 +7591,22 @@ class AutoTask(MyBaseTask):
                 rounds = getattr(self, "_stuck_rounds", 0) + 1
                 self._stuck_rounds = rounds
                 hard_limit = int((self._tuning().get("unknown") or {}).get("stuck_round_limit") or 3)
-                # 确认编队页特殊处理：队伍已满但开训按钮点了没反应（非配队/非精力问题），
-                # 第一轮换个思路——点弹窗右上角 X 退出编队页，让流程重新选人再开训。
+                # 确认编队页特殊处理：开训按钮点了没反应。
+                # 2026-12-19 查明真相：游戏弹「注册球员数量上限，无法进行新的训练」，
+                # 这条 toast 半透明、一闪即逝，OCR 读不到，只能靠「点了开训仍不动」这个行为判定。
+                # 第一轮：点弹窗右上角 X 退出，重新走选人（兼容偶发的配队/刷新问题）；
+                # 重走后第二轮还卡在同一页 = 开训被游戏拒绝 = 注册球员已满 → 明确报错停机。
                 if page == "确认编队" and rounds == 1:
-                    self.log_warning("确认编队页开训按钮无响应（队伍满员、精力足够）→ "
-                                     "点弹窗 X 退出，重新走选人流程")
+                    self.log_warning("确认编队页开训按钮无响应 → 点 X 退出重走选人；"
+                                     "若重走后仍卡这里，就判定是「注册球员已满」（游戏拒训）")
                     self._click_close_x(frame)
                     same_count = 0
                     self._stuck_tried = False
                     self.sleep(wait)
                     continue
+                if page == "确认编队" and rounds >= 2:
+                    self._stop_roster_full(frame)
+                    break
                 if rounds >= hard_limit:
                     self.log_error(f"页面「{page}」连续卡住 {rounds} 轮（约 {15 * rounds} 步）"
                                    f"仍无变化，停机等人工（不再无限重试）", notify=True)
