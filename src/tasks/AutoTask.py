@@ -6023,22 +6023,21 @@ class AutoTask(MyBaseTask):
         for it in items:
             if "消耗" in it["t"] or "确定要继续" in it["t"]:
                 self.log_warning(f"开打前提示：{it['t']}")
-        # 2026-12-19：开训按钮点不动的真相——游戏弹「注册球员数量上限，无法进行新的训练」。
-        # 这条 toast 一闪即逝，OCR 偶尔才读到；读到就明确报错停机，别再盲点按钮空转。
-        if self._roster_full_hint(items):
-            self._stop_roster_full(frame)
-            return None
+        # 注册球员满的拒训提示由主循环全局检测（每帧、在所有页面逻辑之前）负责报错停机，
+        # 这里不再重复判断——那条路径 return None 不会真正停任务，统一走全局 break。
         return self._click_confirm(items, frame)
 
     @staticmethod
     def _roster_full_hint(items) -> bool:
-        """OCR 里有没有「注册球员数量上限 / 无法进行新的训练」这类拒训提示。
+        """OCR 里有没有「注册球员达到上限 / 无法开始新的训练」这条拒训提示。
 
-        实测（2026-12-19）这条 toast 半透明、一闪即逝，OCR 多数时候读不到，
-        所以主判据是「点了开训仍卡在确认编队」的行为判定；这里只作能读到时的锦上添花。
-        用词收窄，避免和训练结束页的「注册球员」球员卡误伤。
+        2026-12-19 修正：昨天用的关键词（「球员数量上限」「无法进行新的训练」）
+        和游戏真实文案对不上，所以一直读不到。参照 ok-hacking 的实测文案：
+        「注册球员达到上限」「无法开始新的训练」。这条提示会盖在确认编队页上，
+        一闪即逝，主循环每帧检测一次，读到就明确报错停机。
+        不用「注册球员」这种宽词——训练结束页有「注册球员」球员卡，会误伤。
         """
-        kws = ("球员数量上限", "无法进行新的训练", "注册球员已满", "注册上限")
+        kws = ("注册球员达到上限", "无法开始新的训练", "注册球员数量上限", "无法进行新的训练")
         for it in items or []:
             t = str(it.get("t") or "")
             if any(k in t for k in kws):
@@ -7334,6 +7333,14 @@ class AutoTask(MyBaseTask):
             # 是否真的拿到，只由真正买成功的那一刻决定（见 _do_egg_machine 末尾）。
 
             joined = " ".join(i["t"] for i in items)
+            # 2026-12-19：注册球员满导致开训被拒——游戏弹「注册球员达到上限，
+            # 无法开始新的训练」。这条 toast 盖在确认编队页上、一闪即逝，且会把
+            # 当前帧判成任意页。所以放在所有页面处理之前，每帧检测一次，读到就
+            # 明确截图+弹窗+报错停机，不再盲目点按钮空转（参照 ok-hacking 的
+            # handle_register_limit —— 它排在所有 handler 最前面）。
+            if self._roster_full_hint(items):
+                self._stop_roster_full(frame)
+                break
             # 局外体力不足弹窗：绝不点「购买」，直接取消
             if self._is_buy_popup(page, items):
                 it = self._find(items, ["取消", "关闭", "稍后"])

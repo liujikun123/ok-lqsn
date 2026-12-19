@@ -11,13 +11,18 @@ from src.tasks.AutoTask import AutoTask
 
 
 def test_keywords():
-    """收窄的关键词：不误伤球员卡/笔记卡，能抓到明确拒训措辞。"""
+    """游戏真实文案必须能抓到；不误伤球员卡/笔记卡。"""
     assert AutoTask._roster_full_hint([{"t": "注册球员"}]) is False, "不应误伤球员卡"
     assert AutoTask._roster_full_hint([{"t": "投射上限+148"}]) is False, "不应误伤笔记卡"
+    # 游戏真实文案（ok-hacking 2026-12-16 实拍）——昨天漏掉的就是这两个
+    assert AutoTask._roster_full_hint([{"t": "注册球员达到上限"}]) is True
+    assert AutoTask._roster_full_hint([{"t": "无法开始新的训练"}]) is True
+    assert AutoTask._roster_full_hint([{"t": "注册球员达到上限无法开始新的训练"}]) is True
+    # 旧措辞兜底
     assert AutoTask._roster_full_hint([{"t": "注册球员数量上限"}]) is True
     assert AutoTask._roster_full_hint([{"t": "无法进行新的训练"}]) is True
     assert AutoTask._roster_full_hint([]) is False
-    print("OK: _roster_full_hint 关键词判定")
+    print("OK: _roster_full_hint 关键词判定（含游戏真实文案）")
 
 
 def test_stop():
