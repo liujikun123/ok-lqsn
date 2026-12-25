@@ -51,7 +51,8 @@ PHASE_SETTLING = "SETTLING"
 PAGE_PHASE = {
     # 明确的收尾页 → SETTLING
     "训练结束": PHASE_SETTLING, "训练评分": PHASE_SETTLING,
-    "恭喜获得": PHASE_SETTLING, "比赛MVP": PHASE_SETTLING,
+    "恭喜获得": PHASE_SETTLING, "道具详情": PHASE_SETTLING, "获得奖励": PHASE_SETTLING,
+    "比赛MVP": PHASE_SETTLING,
     "结算": PHASE_SETTLING, "目标达成": PHASE_SETTLING,
     "行程结果": PHASE_SETTLING, "点击继续": PHASE_SETTLING,
     # 局内主流程 → TRAINING
@@ -65,7 +66,8 @@ PAGE_PHASE = {
     "扭蛋机": PHASE_TRAINING, "出行": PHASE_TRAINING,
     "公园子页": PHASE_TRAINING, "赛前准备": PHASE_TRAINING,
     "选项": PHASE_TRAINING, "剧情事件": PHASE_TRAINING,
-    "训练事件过场": PHASE_TRAINING,
+    "训练事件过场": PHASE_TRAINING, "自动训练": PHASE_TRAINING,
+    "比赛中": PHASE_TRAINING,
     "炒股小游戏": PHASE_TRAINING, "小游戏": PHASE_TRAINING,
     "商店": PHASE_TRAINING, "专注恢复": PHASE_TRAINING,
     "体力恢复": PHASE_TRAINING, "本周总结": PHASE_SETTLING,
@@ -1719,6 +1721,18 @@ class AutoTask(MyBaseTask):
         if ("那就开始吧" in joined and "稍等一下" in joined) or "提议再" in joined                 or ("加练" in joined and ("那就开始吧" in joined or "稍等一下" in joined)):
             return "训练提议"
         # 2. 比赛整条链
+        # 2026-12-25 实跑（第7周 周日 决赛）：赛前「跳过比赛」不可用 → 被推进到战斗画面。
+        #   OCR 只有两队名/比分/倒计时(mm:ss)/球员名/技能词（「指导」「力竭」「二分」…），
+        #   没有任何按钮文字 → 以前判「未知」，通用推进器乱点 15 步停机。
+        #   正常比赛日不会进这里（赛前准备就跳过了）；只在跳不过去时出现。
+        _live_words = sum(1 for w in ("指导", "力竭", "二分", "三分", "罚球", "抢断", "盖帽",
+                                      "助攻", "得分高手", "助攻精英", "瞬步潜行", "快攻", "篮板")
+                          if has(w))
+        if (re.search(r"\d{1,2}\s*[:：]\s*\d{2}", joined) or _live_words >= 2) \
+                and not has("失败", "胜利", "MVP", "好的", "跳过", "下一步", "确定",
+                            "放弃", "评分", "总评", "赛前准备") \
+                and not self._action_btn(items, frame):
+            return "比赛中"
         if has("赛前准备", "跳过比赛", "前往比赛"):
             return "赛前准备"
         # 2.1 加时赛（第 7 周赢了之后追加的那三场）的赛前宣传页：只有
@@ -1752,6 +1766,18 @@ class AutoTask(MyBaseTask):
         # 4. 一段训练收尾
         if "训练评分" in joined:
             return "训练评分"
+        # 2026-12-25 15:04/15:29 实跑（第2、3轮结算）：
+        #   「恭喜获得」页正中正好是奖励条目（冰岚结晶 1250pt）→ 点正中弹「道具详情」；
+        #   「获得奖励」弹层（顶部箱子+标题，中间 2 个奖励图标 20/380，底部「点击任意区域关闭」，
+        #   背后是「恭喜获得」页；玩家：这是训练结算的限时活动页）点奖励图标也会弹「道具详情」，
+        #   关掉后弹层还在 → 再点图标 → 死循环 60+ 步。
+        #   两者都写着「点击任意区域关闭」：识别到就点角落（左下 0.06,0.88），绝不点中间/图标。
+        if "道具详情" in joined and has("点击任意区域", "关闭"):
+            return "道具详情"
+        if "获得奖励" in joined and has("点击任意区域", "下一奖励", "剩余", "关闭"):
+            return "获得奖励"
+        if "点击任意区域关闭" in joined:
+            return "获得奖励"
         if "恭喜获得" in joined:
             return "恭喜获得"
         # 5. 训练中的功能页
@@ -1768,6 +1794,25 @@ class AutoTask(MyBaseTask):
             return "笔记学习"
         if "请选择1个扭蛋" in joined:
             return "扭蛋选择"
+        # 2026-12-25 15:01/15:05 实拍（步行街雪原版扭蛋三选一，W6D6 150117_NOTE_EGG.png）：
+        #   顶部横幅「带来额外的扭蛋收益」**是升级结算给的奖励名，不是页面标题** ——
+        #   奖励/结算提示里也可能出现这句，不能拿它当扭蛋页标志（玩家 15:17 纠正）。
+        #   按页内结构认：3 张属性选项卡（y≈0.39h，标题带「增加/专注/提升」）+ 3 个价格
+        #   （y≈0.66h 纯数字 60/60/100）+ 底部「确定」+ 左下「能力详情」。
+        #   以前没认出来时落到「行程结果」→ 对「确定」连点 15 步不动停机。
+        _egg_cards = sum(1 for it in items
+                         if 0.28 * _h < it["cy"] < 0.50 * _h
+                         and any(w in it["t"] for w in ("增加", "专注", "提升")))
+        _egg_prices = sum(1 for it in items
+                          if 0.58 * _h < it["cy"] < 0.75 * _h
+                          and re.fullmatch(r"\d{1,4}", it["t"]))
+        if (exact("确定") and has("能力详情") and _egg_cards >= 2 and _egg_prices >= 2
+                and not has("奖励", "技能", "看破", "无惧重围", "行为卡")):
+            return "扭蛋选择"
+        # 「带来额外的小游戏收益」同样是奖励横幅名，不能单独当标志；
+        # 「自动训练」只看 3 张带「自动」的卡 + 确定 + 奖励。
+        if joined.count("自动") >= 2 and exact("确定") and has("奖励"):
+            return "自动训练"
         if has("超级扭蛋机", "转动扭蛋"):
             return "扭蛋机"
         if "上新时间" in joined:
@@ -1897,6 +1942,15 @@ class AutoTask(MyBaseTask):
         if (gain and re.search(r"第\s*\d+\s*周", joined)
                 and not self._action_btn(items, frame)):
             return "行程结果"
+        # 7.85 新地图出行页（林中小屋/湖边步道/渔港食堂/商业街）：四张地点卡下面的
+        #      「属性+ / 精力+ / 零用钱+ / 随机增益+」会被 7.9 的 _pills 当成胶囊选项 →
+        #      判「选项」→ 挑属性+的「林中小屋」→ 弹自动训练花金币；金币不够就在
+        #      「选项 ↔ 自动训练」之间死循环（2026-12-25 实跑 第6周 星期日 14:18）。
+        #      地点名 ≥2 就先认出行页，必须排在 7.9 之前。
+        _trip_only = ("林中小屋", "湖边步道", "渔港食堂", "商业街",
+                      "后山鹿道", "雾湖泛舟", "雪见便当")
+        if len([it for it in items if it["t"] in _trip_only]) >= 2:
+            return "出行"
         # 7.9 居中竖排胶囊选项（集训事件三选一这类）：先认出来再选，
         #     不必先白白点 3 次「跳过」等 same_count 攒够（每次约 5 秒）。
         # 2026-12-24：无「跳过」的「阻止她/随她去」训练失败提示页也走这里，
@@ -1981,6 +2035,15 @@ class AutoTask(MyBaseTask):
                         if has(w))
         if hall_hits >= 3 and not re.search(r"星期[一二三四五六日天]", joined):
             return "大厅"
+        # 12.0 雪原合训「自动训练」选择弹窗（2026-12-25 实跑 第6周 星期六 14:05）：
+        #   顶栏仍是「第6周 星期六 48/130 66」，正文是 3 张「自动」卡（体能/弹跳/意识，
+        #   各带 简单/普通、奖励、价格）+ 顶部横幅「带来额外的小游戏收益！」+ 底部白色「确定」。
+        #   横幅那句是升级结算给的奖励名，不是页面标题（玩家 15:17 纠正），别拿它当标志；
+        #   只认 3 张「自动」卡 + 确定 + 奖励。
+        #   以前 12.1 把它当每日页 → 找不到 训练/比赛/休息 → 点屏幕中间空转 400+ 步（10 分钟）。
+        #   必须排在 12/12.1 每日页之前。
+        if joined.count("自动") >= 2 and exact("确定") and has("奖励"):
+            return "自动训练"
         # 12. 每日行动页（枢纽）：带「第N周」+ 右下角真的有行动按钮。
         #     只认「第N周」不行 —— 行程结果、野餐中、粉丝对话这些页顶栏也带第N周，
         #     被当成每日页后找不到按钮，就会一直警告空转（2026-11-23 06:13 实测）。
@@ -2355,6 +2418,124 @@ class AutoTask(MyBaseTask):
             self._click_item(it, "[关闭弹窗]")
             return True
         self.click_relative(0.5, 0.5)
+        return True
+
+    def _do_auto_train(self, items, frame):
+        """雪原合训「自动训练」选择弹窗（2026-12-25 实跑 第6周 周六 14:05）。
+
+        画面：顶栏 第N周/星期/精力/金币，正文 3 张「自动」卡（体能/弹跳/意识，各带
+        简单/普通、奖励「体能10~60 +51」、价格 60/80/80），顶部横幅
+        「带来额外的小游戏收益！」，底部白色「确定」。
+        规则：在买得起的卡里挑奖励上限+加值最高的一张（并列取便宜的），点卡片选中，
+        再点「确定」；都买不起就按默认选中的直接确定（让页面自己走，别死循环）。
+        """
+        h = frame.shape[0] if frame is not None else 0
+        w = frame.shape[1] if frame is not None else 0
+        gold = self._read_gold(items, frame)
+        if gold is None:
+            gold = getattr(self, "gold", None)
+
+        attrs = ("投射", "弹跳", "运控", "体能", "防守", "意识")
+        cards = []
+        if h and w:
+            for it in items:
+                t = (it.get("t") or "").strip()
+                if t not in attrs or not (0.25 <= it["cy"] / h <= 0.45):
+                    continue
+                cx = it["cx"]
+                price, best_dx = None, 0.08 * w
+                gain, bonus, tier = 0, 0, None
+                for it2 in items:
+                    t2 = (it2.get("t") or "").strip()
+                    if abs(it2["cx"] - cx) > 0.13 * w:
+                        continue
+                    ry = it2["cy"] / h
+                    if t2 in ("简单", "普通", "困难") and 0.38 <= ry <= 0.44:
+                        tier = t2
+                    elif 0.58 <= ry <= 0.76 and re.fullmatch(r"\d{1,4}", t2):
+                        dx = abs(it2["cx"] - cx)
+                        if dx < best_dx:
+                            price, best_dx = int(t2), dx
+                    elif 0.45 <= ry <= 0.57:
+                        # 奖励「体能10~60 +51」→ 期望值 (10+60)/2 + 51 = 86
+                        m = re.search(r"(\d+)\s*[~～\-—]\s*(\d+)", t2)
+                        if m:
+                            gain = max(gain, (int(m.group(1)) + int(m.group(2))) / 2.0)
+                        m2 = re.search(r"\+\s*(\d+)", t2)
+                        if m2:
+                            bonus = max(bonus, int(m2.group(1)))
+                cards.append({"skill": t, "it": it, "price": price,
+                              "tier": tier, "gain": gain + bonus})
+
+        # 价格 OCR 偶尔读不到（实拍漏过「简单·体能」的 60）：拿同屏已读到的价格按档位估
+        # （普通=最高价 80，简单≈×0.75=60），免得把读不到价的卡当成「免费/一定买得起」。
+        known = [c["price"] for c in cards if c["price"] is not None]
+        if known:
+            base = float(max(known))
+            for c in cards:
+                if c["price"] is None:
+                    if c.get("tier") == "简单":
+                        c["price"] = int(round(base * 0.75))
+                    elif c.get("tier") in ("普通", "困难"):
+                        c["price"] = int(base)
+
+        ok = self._find(items, ["确定"], exact=True)
+        pick = None
+        afford = []
+        if cards:
+            afford = [c for c in cards
+                      if c["price"] is None or gold is None or c["price"] <= gold]
+            if afford:
+                pick = max(afford, key=lambda c: (c["gain"], -(c["price"] or 0)))
+            else:
+                self.log_warning(
+                    f"[自动训练] 金币 {gold} 买不起任何一张卡"
+                    f"（{[(c['skill'], c['price']) for c in cards]}）→ 不改选，直接确定")
+            if pick is not None and pick["it"] is not None:
+                self._click_item(
+                    pick["it"],
+                    f"[自动训练-选{pick['skill']} 奖励+{pick['gain']} "
+                    f"价格{pick['price']} 金币{gold}]")
+                self.sleep(0.6)
+                f2 = self._frame()
+                if f2 is not None:
+                    ok2 = self._find(self._texts(f2), ["确定"], exact=True)
+                    if ok2 is not None:
+                        ok = ok2
+
+        # 连续 2 次还没走掉（点了确定但画面没变，通常是钱不够买默认那张卡）→ 点右上角
+        # 返回箭头退出（2026-12-25 实跑验证：点 (0.962,0.048) 能回到出行/每日页）
+        self._auto_train_n = getattr(self, "_auto_train_n", 0) + 1
+        if self._auto_train_n >= 3 or (cards and not afford):
+            self.log_warning(f"[自动训练] 金币 {gold} 买不起（或点了确定没走掉）→ 点右上角返回箭头退出")
+            self._auto_train_n = 0
+            self.click_relative(0.962, 0.048)
+            self.sleep(1.2)
+            return True
+
+        if ok is not None:
+            tag = f"[自动训练-确定 选{pick['skill'] if pick else '默认'}]"
+            self._click_item(ok, tag)
+        else:
+            self.log_info("[自动训练] 没读到「确定」→ 按固定位置点底部 0.5/0.906")
+            self.click_relative(0.5, 0.906)
+        self.sleep(1.0)
+        return True
+
+    def _do_match_live(self, items, frame):
+        """比赛进行中（战斗画面）：一直点左下角「快进跳过」按钮，直到比赛打完。
+
+        实拍（2026-12-25 第7周 周日 决赛，玩家标注）：战斗画面底部左侧三个按钮
+        依次是 ⏩ 快进 / 2x / 自动；快进按钮在 1600x900 画面里相对位置约
+        (0.052, 0.932)（由玩家 1156x2510 截图的客户端边界换算：内容 67..1156 / 740..1833）。
+        玩家要求：一直点快进跳过，不要被卡住。
+        """
+        n = getattr(self, "_match_live_n", 0) + 1
+        self._match_live_n = n
+        if n == 1 or n % 20 == 0:
+            self.log_info(f"[比赛中] 战斗画面 → 点左下角快进跳过（第 {n} 次）")
+        self.click_relative(0.052, 0.932)
+        self.sleep(0.7)
         return True
 
     def _do_mvp(self, items, frame):
@@ -2891,19 +3072,26 @@ class AutoTask(MyBaseTask):
         # 教程期间「跳过比赛」是灰的，底部只有「下一页」可点。
         it = self._find(items, ["下一页"])
         if it:
+            self._pretrain_n = 0
             self._click_btn(it, "[赛前教程-下一页]", frame)
             return True
-        it = self._find(items, ["跳过比赛"])
-        if it:
-            self._click_btn(it, "[跳过比赛]", frame)
+        # 2026-12-25 实跑（第7周 周日 决赛）：「跳过比赛」被 OCR 读成「跳过北赛」，
+        #   而且这一场根本不让跳（连点 15 步画面不动）→ 点两次没反应就改点「前往比赛」，
+        #   进入战斗画面后由 _do_match_live 狂点左下角快进。
+        go = self._find(items, ["前往比赛"])
+        skip = self._find(items, ["跳过比赛"]) or self._find(items, ["跳过"])
+        n = getattr(self, "_pretrain_n", 0)
+        if skip and not (go and n >= 2):
+            self._pretrain_n = n + 1
+            self._click_btn(skip, "[跳过比赛]", frame)
             return True
-        it = self._find(items, ["跳过"])
-        if it:
-            self._click_btn(it, "[跳过]", frame)
+        if go:
+            self._pretrain_n = 0
+            self._click_btn(go, "[前往比赛-跳过无效改打]" if skip else "[前往比赛-兜底]", frame)
             return True
-        it = self._find(items, ["前往比赛"])
-        if it:
-            self._click_btn(it, "[前往比赛-兜底]", frame)
+        if skip:
+            self._pretrain_n = n + 1
+            self._click_btn(skip, "[跳过]", frame)
             return True
         self.log_warning("赛前准备页没找到「下一页/跳过比赛」，点屏幕中间")
         self.click_relative(0.5, 0.5)
@@ -2920,6 +3108,33 @@ class AutoTask(MyBaseTask):
             return True
 
         return handler
+
+    def _do_gain_continue(self, items, frame):
+        """「恭喜获得」奖励汇总页：没读到「下一步」时点右下角继续位，不要点正中。
+
+        2026-12-25 15:04 实跑（第 2 轮结算）：屏幕正中正好落在奖励条目上
+        （冰岚结晶 剩余 1250pt）→ 弹「道具详情」→ 关掉又回来 → 再点正中又弹，
+        来回 8 次空转约 30 秒。这里读得到按钮就点按钮，读不到就点「下一步」
+        该在的位置（右下角 0.885,0.925），绝不碰中间奖励条目。
+        """
+        if self._click_confirm(items, frame):
+            return True
+        self.log_info("恭喜获得：没读到按钮 → 点右下角继续位（避开正中奖励条目）")
+        self.click_relative(0.885, 0.925)
+        return True
+
+    def _do_click_anywhere_close(self, items, frame, name="弹层"):
+        """「点击任意区域关闭」类弹层（获得奖励 / 道具详情）：只点左下角落。
+
+        玩家 2026-12-25 15:30：「识别到点击任意区域关闭，就去点角落，点中间容易进入查看
+        道具的页面」。实拍 logs/ocr_now/152934.png：「获得奖励」弹层中间摆着 2 个奖励图标
+        （20/380）+ 底部「点击任意区域关闭」，点图标会弹「道具详情」，关掉后弹层还在 →
+        再点图标 → 死循环。固定点左下空白角 (0.06,0.88)：远离奖励图标/道具条目/右下角
+        （右下角还常有向日葵远程控制浮窗，不能点）。
+        """
+        self.log_info(f"[{name}] 点击任意区域关闭 → 点左下角落 (0.06,0.88)")
+        self.click_relative(0.06, 0.88)
+        return True
 
     def _card_gold_ratio(self, frame, cx):
         """候选卡卡面上半部的金黄色占比。
@@ -5416,7 +5631,9 @@ class AutoTask(MyBaseTask):
                 continue
             t = (it["t"] or "").strip().replace(",", "")
             # 金币是纯数字；带斜杠/中文的是精力或其他槽位，别认
-            if re.fullmatch(r"\d{2,6}", t):
+            # 2026-12-25 实跑：买完 60 元卡后金币剩 6，旧规则 \d{2,6} 丢掉 → 沿用旧值 66
+            # → 以为还买得起 60 元的卡，在自动训练弹窗空转。改成 1 位也认。
+            if re.fullmatch(r"\d{1,6}", t):
                 gold = int(t)
                 # 金币不会是 3 位数以下的精力上限误读（这里只要位置对就认）
                 self.gold = gold
@@ -8352,7 +8569,7 @@ class AutoTask(MyBaseTask):
     # 「今天探没探笔记 / 进没进过店 / 这是第几轮」这类**记账**，不用记完整画面。
     RESUME_FIELDS = (
         "saw_training", "in_training", "phase", "weekday", "item_checked",
-        "trip_picked", "trip_probe", "trip_probe_done",
+        "trip_picked", "trip_probe_done",
         "trip_probe_retry", "trip_probe_retry_day",
         "trip_back_tries", "shop_day", "shop_week", "shop_bought",
         "shop_has_stamina", "shop_weekday", "shop_bought_trip", "shop_bought_cats",
@@ -8618,6 +8835,13 @@ class AutoTask(MyBaseTask):
         for step in range(1, max_steps + 1):
             self._last_step_at = time.time()
             self._ensure_foreground()
+            if last_page not in (None, "自动训练"):
+                self._auto_train_n = 0
+            if last_page != "比赛中":
+                self._match_live_n = 0
+            if last_page != "赛前准备":
+                self._pretrain_n = 0
+            _prev_page = last_page
             # 断点：每 3 秒写一次（不是每步，省 IO）；异常停机时也只丢 3 秒内的进度
             if time.time() - getattr(self, "_resume_saved_at", 0) >= 3.0:
                 self._save_state(step, last_page or "起点")
@@ -8762,6 +8986,10 @@ class AutoTask(MyBaseTask):
                 result = self._do_train_confirm(items, frame)
             elif page == "炒股小游戏":
                 result = self._do_stock(items, frame)
+            elif page == "自动训练":
+                self._do_auto_train(items, frame)
+            elif page == "比赛中":
+                self._do_match_live(items, frame)
             elif page == "每日页":
                 self._do_daily(items, frame)
             elif page == "大厅":
@@ -8828,7 +9056,11 @@ class AutoTask(MyBaseTask):
                 self._do_next("训练评分")(items, frame)
             elif page == "恭喜获得":
                 self._capture_score(items, frame, page)
-                self._do_next("恭喜获得")(items, frame)
+                self._do_gain_continue(items, frame)
+            elif page == "道具详情":
+                self._do_click_anywhere_close(items, frame, "道具详情")
+            elif page == "获得奖励":
+                self._do_click_anywhere_close(items, frame, "获得奖励")
             elif page == "训练结束":
                 # 这一屏有「前往主界面 / 编队 / 记录笔记 / 下一步」四个按钮。
                 # 「训练结束」四个字是标题，不是按钮（22:44 连点 15 次标题，原地空转）。
