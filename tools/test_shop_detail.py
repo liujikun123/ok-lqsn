@@ -30,6 +30,7 @@ def it(t, x, y):
 
 class Stub:
     _shop_detail_ok = AutoTask._shop_detail_ok
+    _shop_core = AutoTask._shop_core
     texts = []
     logs = []
 
@@ -37,6 +38,9 @@ class Stub:
         return self.texts
 
     def log_warning(self, m):
+        self.logs.append(m)
+
+    def log_info(self, m):
         self.logs.append(m)
 
 
@@ -71,9 +75,9 @@ def _():
     assert check("弹跳秘籍", "弹跳秘籍+") is True
 
 
-@case("面板标题还没渲染出来（读不到字）→ 放行，不能因为没读到就拦")
+@case("面板标题区读不到字（可能还停在上一件）→ 不放行（2026-12-24 修正）")
 def _():
-    assert check(None, "白神的馈赠") is True
+    assert check(None, "白神的训练手册") is False
 
 
 @case("面板标题带效果文字（「弹跳+40」）也能对上")
@@ -84,6 +88,38 @@ def _():
 @case("名字太短（1 个字）→ 不做判断，放行")
 def _():
     assert check("弹跳秘籍+", "+") is True
+
+
+@case("2026-12-24 15:19 实跑：面板停在「神之庇佑+」（100元）而目标「白神的笔记」→ 必须拦")
+def _():
+    assert check("神之庇佑+", "白神的笔记") is False
+
+
+@case("面板标题「白神的笔记+」vs 目标「白神的笔记」→ 放行")
+def _():
+    assert check("白神的笔记+", "白神的笔记") is True
+
+
+@case("标题区只有价格「-100」没有标题 → 不得把它当标题放行")
+def _():
+    Stub.texts = [it("-100", 1030, 36), it("707", 920, 37)]
+    Stub.logs = []
+    assert Stub()._shop_detail_ok(Frame(), "白神的笔记") is False
+
+
+@case("前缀相同但余下不是数字（「白神的馈赠」vs「白神的笔记」）→ 拦")
+def _():
+    assert check("白神的馈赠", "白神的笔记") is False
+
+
+@case("2026-12-24 15:54 实跑：繁体「器材手冊」vs「器材手册」→ 放行（同一件，OCR 字形差异）")
+def _():
+    assert check("器材手冊", "器材手册") is True
+
+
+@case("2026-12-24 16:00 实跑：货架读成「自神」、面板是「白神」→ 放行（同一件）")
+def _():
+    assert check("白神的训练手册", "自神的训练手册") is True
 
 
 def main():

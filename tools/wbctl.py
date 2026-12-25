@@ -71,12 +71,26 @@ def _workbench_alive() -> bool:
         return os.path.exists(RESULT)
 
 
+def _clean_env() -> dict:
+    """尽量剔掉沙箱会话变量再拉工作台（尽人事：沙箱驱动可能仍会重新注入，
+    真正根治是从普通终端/计划任务里启动工作台）。"""
+    bad = ("LSBOX_", "SANDBOX_", "CODEBUDDY_", "WORKBUDDY_")
+    exact = ("TRACEPARENT", "BAGGAGE", "__PYVENV_LAUNCHER__", "PYSIDE6_OPTION_PYTHON_ENUM")
+    return {k: v for k, v in os.environ.items()
+            if k not in exact and not k.startswith(bad)}
+
+
 def cmd_up() -> None:
     if _workbench_alive():
         print("工作台已在运行")
         return
     print("启动工作台…")
-    subprocess.Popen([PY, "-m", "workbench"], cwd=ROOT,
+    in_sandbox = any(k.startswith(("LSBOX_", "SANDBOX_")) for k in os.environ)
+    if in_sandbox:
+        print("!! 当前是沙箱内的终端：从这里拉起的工作台，等这条命令会话结束，"
+              "它再起子进程会 exit 5 零输出（训练点了没反应）。"
+              "建议：自己在普通终端/桌面快捷方式里启动工作台，或让拉起它的会话一直活着。")
+    subprocess.Popen([PY, "-m", "workbench"], cwd=ROOT, env=_clean_env(),
                      creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
     for _ in range(40):
         time.sleep(0.25)

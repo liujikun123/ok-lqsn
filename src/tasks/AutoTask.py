@@ -60,14 +60,16 @@ PAGE_PHASE = {
     "器材选择": PHASE_TRAINING, "确认编队": PHASE_TRAINING,
     "开始训练确认": PHASE_TRAINING, "训练结果": PHASE_TRAINING,
     "训练确认": PHASE_TRAINING, "行为卡": PHASE_TRAINING,
-    "笔记学习": PHASE_TRAINING, "经理增益": PHASE_TRAINING,
+    "笔记学习": PHASE_TRAINING,
     "训练提议": PHASE_TRAINING, "扭蛋选择": PHASE_TRAINING,
     "扭蛋机": PHASE_TRAINING, "出行": PHASE_TRAINING,
     "公园子页": PHASE_TRAINING, "赛前准备": PHASE_TRAINING,
     "选项": PHASE_TRAINING, "剧情事件": PHASE_TRAINING,
+    "训练事件过场": PHASE_TRAINING,
     "炒股小游戏": PHASE_TRAINING, "小游戏": PHASE_TRAINING,
     "商店": PHASE_TRAINING, "专注恢复": PHASE_TRAINING,
     "体力恢复": PHASE_TRAINING, "本周总结": PHASE_SETTLING,
+    "训练计划预览": PHASE_SETTLING,
 }
 
 # 页面级状态转移软约束（2026-11-23 玩家要求）——「上页→当前页」明显不可能时记警告+截图，
@@ -128,6 +130,10 @@ def _num(text):
     return int(m.group(1)) if m else None
 
 
+class StepStopRequested(Exception):
+    """步进模式下操作者选择「停止」时抛出，用于干净地退出本轮并保留断点。"""
+
+
 class AutoTask(MyBaseTask):
 
     # 底部出现「成排黄卡片」时，允许把误判纠正成事件页的页面集合。
@@ -141,14 +147,13 @@ class AutoTask(MyBaseTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = "自动训练 / Auto"
-        self.description = "自动跑一轮完整训练：训练 → 事件 → 经理增益 → 比赛 → 训练结束 → 回大厅"
+        self.description = "自动跑一轮完整训练：训练 → 事件 → 比赛 → 训练结束 → 回大厅"
         self.icon = Icon.SYNC
         self.default_config.update({
             "最大步数": 1500,
             "等待秒数": 1.3,
             "扭蛋目标关键词": "笔记,继承",   # 步行街扭蛋三选一里「笔记 / 继承」都算
             "扭蛋最高价": 120,
-            "经理增益策略": "最高加成",
             # 训练项读数失败（点开训练项后「训练项详情」没弹出来 / 0 帧有效）怎么办。
             # 玩家 2026-11-26 原话：「为什么读数 0 帧这么多还继续？应该停下来」——
             # 蒙着按默认项继续 = 白扔一次训练，而且事后看不出来。默认：停。
@@ -212,6 +217,8 @@ class AutoTask(MyBaseTask):
         # 现在每日页在「精力 < 阈值」时进店看一眼，按天记账，一天最多进一次。
         self.shop_day = None
         self.shop_week = None          # 上次看货是第几周（只用来给「找不到商店按钮」的日志去重）
+        # 点了「商店」但还没确认真的进了店：(day, 已点次数)。进店前不写 shop_day（2026-12-24 修）
+        self.shop_enter_pending = None
         self.unknown_count = 0
         self.known_overlay_hits = {}     # 已知浮层命中计数 {名称: 次数}，收工摘要用
         self.unknown_texts = []          # 真·未知页的文字（最多留 20 条），收工摘要/排复用
@@ -236,6 +243,7 @@ class AutoTask(MyBaseTask):
         # 本次进店每个商品名试过几次。点开详情面板对不上名字时记为失败，试满 2 次就跳过 ——
         # 防止「白神的馈赠」这种 OCR 定位歪了的情况反复点同一张卡（2026-11-28 实测连点 4 次）。
         self.shop_tried_names = {}
+        self.shop_frozen_names = set()   # 整轮冻结/不可购买商品（防死循环）
         self.shop_drag_off = False   # 新的一次进店：重新允许拖拽翻货架
         # 进店只扫一次货架、排一张购买名单（2026-11-29 玩家：别每买一件就重扫）。
         self.shop_scan_done = False
@@ -576,6 +584,123 @@ class AutoTask(MyBaseTask):
 
     # ---------- 焦点根治：所有点击/按键前强制确认游戏前台 ----------
 
+    # ---------- 步进调试模式（玩家 2026-12-24）----------
+    # 开关：`.state/step/ON` 文件存在即开启（AI / 人可随时增删，运行中立即生效）。
+    # 每次点击前把「第几步、什么页面、打算点哪个文字/坐标、整屏 OCR 列表、截图」写进
+    # `.state/step/request.json`，然后阻塞等待 `.state/step/response.json`（seq 要对上）：
+    #   {"seq":N,"action":"approve"}            照原计划点
+    #   {"seq":N,"action":"pick","index":i}     改点 OCR 列表第 i 项
+    #   {"seq":N,"action":"pick","text":"xxx"}  改点第一个包含 xxx 的 OCR 项
+    #   {"seq":N,"action":"xy","x":..,"y":..}   改点指定坐标
+    #   {"seq":N,"action":"skip"}               这一步不点
+    #   {"seq":N,"action":"stop"}               停止本轮（保留断点）
+    def _step_dir(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        return os.path.join(root, ".state", "step")
+
+    def _step_on(self):
+        try:
+            return os.path.exists(os.path.join(self._step_dir(), "ON"))
+        except Exception:
+            return False
+
+    def _step_gate(self, x, y):
+        """步进闸门：写请求 → 等确认 → 返回 (x, y) 或 None(跳过)；stop 抛 StepStopRequested。"""
+        import json
+        d = self._step_dir()
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            return (x, y)
+        ctx = getattr(self, "_step_ctx", None) or {}
+        items = ctx.get("items") or []
+        frame = ctx.get("frame")
+        seq = int(getattr(self, "_step_seq", 0)) + 1
+        self._step_seq = seq
+        lst, near_i, best_d = [], None, 1e18
+        for i, it in enumerate(items):
+            cx, cy = float(it.get("cx", 0)), float(it.get("cy", 0))
+            dd = abs(cx - x) + abs(cy - y)
+            lst.append({"i": i, "t": str(it.get("t") or ""), "cx": int(cx), "cy": int(cy)})
+            if dd < best_d:
+                best_d, near_i = dd, i
+        shot = os.path.join(d, f"frame_{seq:04d}.jpg")
+        try:
+            if frame is not None:
+                cv2.imencode(".jpg", frame)[1].tofile(shot)   # 非 ASCII 路径安全写法
+            else:
+                shot = ""
+        except Exception:
+            shot = ""
+        resp_p = os.path.join(d, "response.json")
+        req = {
+            "seq": seq, "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "step": ctx.get("step"), "page": ctx.get("page"),
+            "x": int(x), "y": int(y),
+            "target": lst[near_i] if near_i is not None else None,
+            "dist": int(best_d) if near_i is not None else None,
+            "shot": shot, "items": lst,
+        }
+        try:
+            if os.path.exists(resp_p):
+                os.remove(resp_p)
+            tmp = os.path.join(d, "request.json.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(req, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, os.path.join(d, "request.json"))
+        except Exception as e:
+            self.log_warning(f"[步进] 写 request.json 失败（{e}）→ 直接放行点击")
+            return (x, y)
+        tgt = (req["target"] or {}).get("t", "?")
+        self.log_info(f"[步进] 待确认 #{seq}｜第{ctx.get('step')}步 页面「{ctx.get('page')}」"
+                      f"｜计划点 ({int(x)},{int(y)})≈「{tgt}」(距{req['dist']}px)"
+                      f"｜写 response.json: approve/pick/skip/stop")
+        while True:
+            self._last_step_at = time.time()      # 别让看门狗把「等确认」当成卡住
+            if not self._step_on():
+                self.log_info("[步进] 开关已关闭 → 本次放行")
+                return (x, y)
+            r = None
+            try:
+                with open(resp_p, encoding="utf-8") as f:
+                    r = json.load(f)
+            except Exception:
+                r = None
+            if r and int(r.get("seq") or 0) == seq:
+                act = str(r.get("action") or "approve").lower()
+                if act in ("skip", "no"):
+                    self.log_info(f"[步进] #{seq} 操作者选择跳过本次点击")
+                    return None
+                if act == "stop":
+                    self.log_info(f"[步进] #{seq} 操作者选择停止本轮")
+                    raise StepStopRequested()
+                if act == "xy" and "x" in r and "y" in r:
+                    nx, ny = float(r["x"]), float(r["y"])
+                elif act == "pick":
+                    idx = r.get("index")
+                    txt = r.get("text")
+                    it = None
+                    try:
+                        if idx is not None:
+                            it = items[int(idx)]
+                        elif txt:
+                            it = next((z for z in items if str(txt) in str(z.get("t") or "")), None)
+                    except Exception:
+                        it = None
+                    if it is None:
+                        self.log_warning(f"[步进] #{seq} pick 找不到目标（{r.get('index')!r}/{r.get('text')!r}）→ 按原计划点")
+                        return (x, y)
+                    try:
+                        nx, ny = self._item_landing(it)
+                    except Exception:
+                        nx, ny = float(it.get("cx", 0)), float(it.get("cy", 0))
+                    self.log_info(f"[步进] #{seq} 操作者改点「{it.get('t')}」@{int(nx)},{int(ny)}")
+                else:
+                    self.log_info(f"[步进] #{seq} 操作者确认 → 按原计划点击")
+                    return (x, y)
+                return (float(nx), float(ny))
+            time.sleep(0.2)
+
     def click(self, *args, **kwargs):
         """覆盖框架 click：点击那一刻必须保证游戏在前台。
 
@@ -584,9 +709,33 @@ class AutoTask(MyBaseTask):
         click_relative / click_box 内部最终都调到 self.click，覆盖这里一处即可全覆盖。
         向日葵远程、切窗口看资料、输入法候选框都会抢焦点，所以必须每次点击前确认。
         """
-        self._ensure_foreground()
         x = args[0] if len(args) > 0 else kwargs.get("x")
         y = args[1] if len(args) > 1 else kwargs.get("y")
+        # 步进模式：所有点击（含 click_relative 透传下来的）都先过闸门
+        woke = 0.0
+        if (self._step_on() and isinstance(x, (int, float)) and isinstance(y, (int, float))
+                and not isinstance(x, bool) and not isinstance(y, bool)):
+            _t0 = time.time()
+            got = self._step_gate(float(x), float(y))
+            woke = time.time() - _t0
+            if got is None:
+                return
+            x, y = got
+            if len(args) > 0:
+                args = (x, y) + tuple(args[2:])
+            else:
+                kwargs["x"], kwargs["y"] = x, y
+            if "x" in kwargs and len(args) > 0:
+                kwargs.pop("x", None)
+                kwargs.pop("y", None)
+        self._ensure_foreground()
+        if woke >= 1.0:
+            # 2026-12-24 实跑：步进阻塞 9s 后放行的点击「点了等于没点」（卡片没被选中，
+            # 点击前后两帧字节完全相同）。长时间等待后先重申前台、给窗口一点时间
+            # 重新接收输入，再发点击。
+            self.log_info(f"[步进] 阻塞 {woke:.1f}s 后放行 → 重申前台并等 0.15s 再点")
+            self._ensure_foreground()
+            time.sleep(0.15)
         if (isinstance(x, (int, float)) and isinstance(y, (int, float))
                 and not isinstance(x, bool) and self._blocked_at(x, y)):
             # 2026-11-24 10:00 实跑踩坑：日志一直点右上角 ↩，画面 15 步零变化。
@@ -1039,6 +1188,112 @@ class AutoTask(MyBaseTask):
 
     # ---------- 页面识别 ----------
 
+    def _train_fail_event(self, items, frame):
+        """训练失败剧情页（2026-12-24 大更新新页：「阻止她 / 随她去」）。
+
+        玩家明确：出现「阻止她」就代表前一轮训练失败；但它只是提示事件，
+        剧情照常按「竖排最上」自动选（旧规则，即「阻止她」）继续训练，
+        不停机等人工。本函数只用于在判页/选完后打一条告警日志。
+
+        判据：屏上出现「阻止」或「随她」短词 + 至少两个居中短文本 + 无行动/推进按钮。
+        """
+        if frame is None or not items:
+            return False
+        h, w = frame.shape[:2]
+        ts = [(it.get("t") or "").strip() for it in items]
+        joined = " ".join(ts)
+        if any(k in joined for k in ("训练", "商店", "比赛", "出行", "决定", "跳过",
+                                     "下一步", "确定", "继续", "购买")):
+            return False
+        hit = sum(1 for t in ts if ("阻止" in t or "随她" in t or "随她去" in t))
+        if hit == 0:
+            return False
+        centre = [it for it in items
+                  if abs(it["cx"] - w / 2) < 0.12 * w
+                  and 0.20 < it["cy"] / h < 0.85
+                  and 2 <= len((it.get("t") or "").strip()) <= 8
+                  and re.search(r"[\u4e00-\u9fff]", it.get("t") or "")]
+        return len(centre) >= 2
+
+    def _story_pills(self, items, frame):
+        """无「跳过」的纯剧情二选一胶囊（2026-12-24 大更新新页：「阻止她 / 随她去」）。
+
+        这页只有顶栏 + 角色立绘 + 屏幕中央竖排两个白底圆角胶囊（粉/绿描边），
+        没有标题、没有收益说明、没有「跳过」，也没有每日页的行动按钮。
+        玩家 2026-12-24 明确：出现「阻止她」只是前一轮训练失败的提示，
+        剧情照常自动选（旧规则：无收益选项按竖排最上，即「阻止她」），
+        不能因此停机等人工。
+
+        判据从严，避免误伤每日页/商店/结果页：
+          · 无行动按钮词、无跳过/继续/决定等推进词
+          · 2~3 个居中竖排的中文短文本（宽 0.25~0.75w、高 0.05~0.12h）
+          · 宽度接近、x 中心都在中线附近、y 间距均匀
+          · 胶囊底色偏白（高亮低饱和）
+        """
+        if frame is None or not items:
+            return []
+        h, w = frame.shape[:2]
+        joined = " ".join(it["t"] for it in items)
+        # 2026-12-25 实跑：选项文字本身可能带「训练/休息/出行」字样（如「安慰她 / 照常训练」
+        # 「阻止她 / 随她去」），旧版按子串一律拒绝 → 这类二选一页被判未知页，通用推进器
+        # 去点角落的数字。改成用「右下角真有行动按钮」把每日页排掉，而不是禁选项里的词。
+        if any(k in joined for k in ("跳过", "决定", "下一步", "确定", "确认", "继续",
+                                     "购买", "注册球员", "无法开始")):
+            return []
+        if self._action_btn(items, frame):
+            return []
+        if not re.search(r"第\s*\d+\s*周", joined):
+            return []
+        out = []
+        for it in items:
+            t = (it["t"] or "").strip()
+            if not (2 <= len(t) <= 12) or not re.search(r"[\u4e00-\u9fff]", t):
+                continue
+            if re.match(r"^[\x00-\x7F]+$", t):
+                continue
+            if not (0.20 < it["cy"] / h < 0.85):
+                continue
+            if abs(it["cx"] - w / 2) > w * 0.08:
+                continue
+            bw = it["b"].width
+            bh = it["b"].height
+            # 注意：OCR 框只包住「文字」而非整颗胶囊（实拍「阻止她」文字框 136×52，
+            # 胶囊本身 864×78），所以这里按文字框尺寸卡，胶囊底色另用视觉采样判。
+            if not (0.04 * w <= bw <= 0.30 * w and 0.03 * h <= bh <= 0.10 * h):
+                continue
+            # 胶囊底色：偏离文字中心到胶囊左右空白区采样（中心是黑字，不能采）。
+            # 半透明胶囊会透出背景（床/窗/立绘），单侧采样可能撞上深色背景 → 两侧都采，
+            # 任一侧够亮够淡就算过。
+            lit = False
+            try:
+                for dx in (0.20 * w, -0.20 * w, 0.15 * w, -0.15 * w):
+                    sx = int(it["cx"] + dx)
+                    sy = int(it["cy"])
+                    if not (0 <= sx < w):
+                        continue
+                    px = frame[max(0, sy - 8):sy + 8, max(0, sx - 10):sx + 10]
+                    if px.size == 0:
+                        continue
+                    hsv = cv2.cvtColor(px, cv2.COLOR_BGR2HSV)
+                    if float(hsv[:, :, 1].mean()) <= 95 and float(hsv[:, :, 2].mean()) >= 160:
+                        lit = True
+                        break
+            except Exception:
+                lit = True
+            if not lit:
+                continue
+            out.append(it)
+        if not (2 <= len(out) <= 4):
+            return []
+        widths = [x["b"].width for x in out]
+        if max(widths) > min(widths) * 2.0:
+            return []
+        out.sort(key=lambda x: x["cy"])
+        gaps = [out[i + 1]["cy"] - out[i]["cy"] for i in range(len(out) - 1)]
+        if any(not (0.05 * h <= g <= 0.30 * h) for g in gaps):
+            return []
+        return out
+
     def _pills(self, items, frame):
         """屏幕中间竖排的胶囊选项（集训事件送礼物这类）。
 
@@ -1047,10 +1302,12 @@ class AutoTask(MyBaseTask):
         必须选中一项才能继续。
 
         注意：这个判定很宽松、容易误伤，所以只在「剧情页连续点跳过 3 次没变化」时才用。
+        2026-12-24：没有「跳过」的纯剧情二选一也走这里（见 `_story_pills`），
+        按竖排最上自动选，继续训练不停机。
         """
         h, w = frame.shape[:2]
         if not any("跳过" in it["t"] for it in items):
-            return []
+            return self._story_pills(items, frame)
         if any(it["t"] in ("训练", "休息", "商店", "比赛", "出行") for it in items):
             return []
         out = []
@@ -1442,6 +1699,12 @@ class AutoTask(MyBaseTask):
         #     于是对着公园页猛点「决定」坐标，卡死 15 步（2026-11-23 06:11 实测）。
         if "在公园干点什么好呢" in joined:
             return "公园子页"
+        # 2026-12-25 实跑（第2周周日）：湖边步道子页标题「在湖边步道干点什么好呢?」+ 三张地点卡
+        # （后山鹿道/雾湖泛舟/雪见便当）。OCR 偶尔只认出 1 个地点名 → 9.0 的「地点名 ≥2」
+        # 落空，页面落到 7.6 被判成「行程结果」→ 点屏幕中间没反应、停在子页上不动。
+        # 标题里的「干点什么好呢」是这类地点子页的独占指纹，比数地点名可靠。
+        if "干点什么好呢" in joined:
+            return "出行"
         # 1.55 确认编队页（2026-11-23 10:37 实测）
         #      打开训练后先弹这一页：左侧「训练队伍」五人、右侧「训练笔记 / 器材」，
         #      底部「将消耗 89/30 开始训练，确定要继续吗？」+ 黄色大按钮「开始训练」。
@@ -1461,7 +1724,16 @@ class AutoTask(MyBaseTask):
         # 2.1 加时赛（第 7 周赢了之后追加的那三场）的赛前宣传页：只有
         #     「EXTRA MISSION · VS XX学园」+「1天战胜XX」这类标题，没有任何按钮文字，
         #     以前判成未知页，靠兜底连点中间 2~3 步才过去。
-        if "EXTRA MISSION" in joined or ("VS" in joined and has("战胜", "全国", "学园", "公学")):
+        # 2026-12-24 15:31 实跑（第7周周三 每日页 顶栏活动横幅「战胜雪山选拔队」+「VS雪山」）：
+        #   被这条按「VS + 战胜」抢成赛前准备 → 去点屏幕中央，真正的行动按钮理都不理。
+        #   真正的 EXTRA MISSION 宣传页没有任何行动按钮；每日页右下角一定有
+        #   「训练/休息/出行/比赛/迎战」之一。有行动按钮就不算赛前准备。
+        _h = frame.shape[0] if frame is not None else 900
+        _w = frame.shape[1] if frame is not None else 1600
+        _act = any(it["t"] in ("训练", "休息", "出行", "比赛", "迎战")
+                   and it["cx"] > _w * 0.60 and it["cy"] > _h * 0.45 for it in items)
+        if "EXTRA MISSION" in joined or (not _act and "VS" in joined
+                                        and has("战胜", "全国", "学园", "公学")):
             return "赛前准备"
         if exact("MVP") or "MVP" in joined:
             return "比赛MVP"
@@ -1498,8 +1770,6 @@ class AutoTask(MyBaseTask):
             return "扭蛋选择"
         if has("超级扭蛋机", "转动扭蛋"):
             return "扭蛋机"
-        if has("请选择一种加强训练", "加强训练成功"):
-            return "经理增益"
         if "上新时间" in joined:
             return "商店"
         # 5.9 开训前的选人三连已统一提到第 5 条之前（契合度冲突）；此处只留确认编队。
@@ -1516,8 +1786,27 @@ class AutoTask(MyBaseTask):
         #     素材来自 logs/ok-script.log 真实「未知页面」记录（1104 次里的大头）。
         if has("本周总结", "球队评分"):
             return "本周总结"
+        # 2026-12-24 15:17 实跑：周结算后的「白神的训练计划」下周行程预告页（表格式，
+        # 列头 星期一…星期日，格子里写着雪见便当/防守训练…）。表里「雪见便当」出现
+        # ≥2 次 → 被下面的出行页规则（地点名 ≥2）抢走，当成出行页对着预告表格里的文字
+        # 乱点。它其实是无交互的过场，点屏幕中央推进即可。
+        if "的训练计划" in joined and has("星期一", "星期二", "星期三"):
+            return "训练计划预览"
         if "点击屏幕继续" in joined:
             return "点击继续"
+        # 6.95 训练事件 / 球星卡事件（2026-12-25 实跑）：
+        #   左上角粉牌「训练事件 + 标题」，有两种长相：
+        #     ① 真带选项的（底部黄卡片 / 居中胶囊 / 图形卡框 ≥2 个）→ 按「选项」走 _do_choice；
+        #     ② 只是过场动画（「严冬的邀请函」满屏 +17 属性标记、底部一条 ▼；
+        #        「演绎时间到」纯场景图）——没有选项，点一下/等它播完就过。
+        #   旧规则一律判「选项」→ _rank_options 把「+16」之流当选项点，或 _do_pick_by_boxes
+        #   把黄色六边形属性标当卡框乱点。这里先看有没有真的选项，没有就归过场页。
+        if "训练事件" in joined and not exact("跳过"):
+            has_opts = frame is not None and (
+                len(self._pills(items, frame)) >= 2
+                or len(self._event_cards(frame, items) or []) >= 2
+                or len(self._find_card_boxes(frame) or []) >= 2)
+            return "选项" if has_opts else "训练事件过场"
         # 属性成长面板：is_attr_panel 命中就判训练结果，不再要求 ≥3 个属性词 ——
         # 实测有整页只剩「倍率加成 心·技·体 へ」这种（OCR 把属性行全吞了），
         # 严格计数会掉到未知页连点中间。它是点一下就过的非交互页，判训练结果最安全。
@@ -1610,8 +1899,18 @@ class AutoTask(MyBaseTask):
             return "行程结果"
         # 7.9 居中竖排胶囊选项（集训事件三选一这类）：先认出来再选，
         #     不必先白白点 3 次「跳过」等 same_count 攒够（每次约 5 秒）。
-        if frame is not None and "跳过" in joined and len(self._pills(items, frame)) >= 2:
+        # 2026-12-24：无「跳过」的「阻止她/随她去」训练失败提示页也走这里，
+        #     记录一条告警但照常按竖排最上自动选，继续训练不停机。
+        if frame is not None and len(self._pills(items, frame)) >= 2:
+            if self._train_fail_event(items, frame):
+                self.log_warning("识别到训练失败剧情页（阻止她/随她去）→ 前一轮训练失败；"
+                                 "按竖排最上自动选，继续训练")
             return "选项"
+        # 9.0 新地图出行页（2026-12-24 实拍 123127.png：林中小屋/湖边步道/渔港食堂/商业街
+        #     四张地点卡）。右下角返回箭头会被 8.1 的「白色▼」误判成剧情对话页，
+        #     所以有 ≥2 个地点名就直接判出行（在 8.1 之前）。
+        if len([it for it in items if it["t"] in self.TRIP_NAMES]) >= 2:
+            return "出行"
         # 8. 剧情 / 事件（有「跳过」的大多是对话页；事件页另有黄卡片兜底）
         if exact("跳过") or "跳过" in joined:
             return "剧情事件"
@@ -1631,9 +1930,8 @@ class AutoTask(MyBaseTask):
         #     抽成方法，离线扫描时可 monkeypatch 关掉来对比新旧分类、验证零误伤。
         if self._is_event_reply(items, frame):
             return "剧情事件"
-        # 8.5 训练事件 / 球星卡事件：正文常提到「公园」这类词，会被下面的出行规则抢走
-        if "训练事件" in joined and not exact("跳过"):
-            return "选项"
+        # 8.5 训练事件 / 球星卡事件 已在 6.95 提前判过（带选项→选项，纯过场→训练事件过场），
+        #     这里不再兜底成选项，免得没有选项的过场页被 _rank_options 乱点。
         # 9. 出行三连。
         #    不能用「正文里出现公园/餐厅」判定 —— 事件正文写「篮球社集体在公园打街球」，
         #    结果整页被当成出行页，找不到地点就一直警告空转（2026-11-23 06:17 卡死 14 步）。
@@ -1688,6 +1986,21 @@ class AutoTask(MyBaseTask):
         #     被当成每日页后找不到按钮，就会一直警告空转（2026-11-23 06:13 实测）。
         if re.search(r"第\s*\d+\s*周", joined) and self._action_btn(items, frame):
             return "每日页"
+        # 12.05 每日页→行程结果的转场帧（2026-12-24 15:43 实跑，第1周周五）：
+        #   OCR = ['第1周','星期五','3 40/130','168','4天','提升温度至-20°以上，迎接暴风雪',
+        #          '球场Lv.3','-14℃','10/25','餐车Lv.2','14/20']
+        #   行动按钮已经消失，但 12.1 只看「第N周 + 星期X + 精力 a/b」还是判成每日页，
+        #   _do_daily 找不到按钮告警后点屏幕中间——虽然碰巧推进了，但那是错判。
+        #   特征：没有任何行动按钮 + 底部有球场/餐车/温度这类建设信息 → 按无按钮过场页走
+        #   （行程结果就是点中间推进）。建筑升级浮层/点击屏幕继续有自己规则，排除掉。
+        _transit = (not self._action_btn(items, frame)
+                    and re.search(r"第\s*\d+\s*周", joined)
+                    and "星期" in joined
+                    and re.search(r"\d{1,3}\s*/\s*\d{1,3}", joined)
+                    and has("球场", "餐车", "℃", "提升温度")
+                    and not has("建筑等级提升", "等级增加至", "点击屏幕继续"))
+        if _transit:
+            return "行程结果"
         # 12.1 按钮文字被读花/被提示条挤掉的每日页（2026-11-23 13:0x 实跑：
         #      ['第1周','星期二','3 113/130','60','6','数早三','购买并使用防守秘籍']
         #      被当未知页，白点好几步）。「第N周 + 星期X + 精力 a/b」这三件套
@@ -1717,6 +2030,11 @@ class AutoTask(MyBaseTask):
         #      必须在 12.2 之前拦掉，归到「点击继续」类。
         if self._is_bonus_celebration(frame):
             return "点击继续"
+        # 12.19b 建筑等级提升浮层（2026-12-24 实拍 120252_confirm_gray_pick_45.png）：
+        #      「建筑等级提升！」+「营舍的等级增加至4」，没有按钮。
+        #      旧流程被右侧等级卡误判成选人页 → 配队没满暂停。点一下底部提示框即可过。
+        if any(k in joined for k in ("建筑等级提升", "等级增加至", "等级提升")):
+            return "点击继续"
         # 12.2 视觉兜底：OCR 一个字都没认全，但右侧有 ≥2 张带等级牌的成员卡
         #      → 这是选人页（选择队友/额外队友）。纯靠 OCR 时这类页常被漏读成未知，
         #      白点中间空转；用画面硬特征补上（2026-11-23 玩家要求 OCR 之外加视觉信号）。
@@ -1735,11 +2053,29 @@ class AutoTask(MyBaseTask):
         m2 = re.search(r"星期([一二三四五六日天])", joined)
         if m2:
             day = WEEKDAYS.get(m2.group(1))
+        if day is None:
+            # 2026-12-24 15:41 实跑：新赛季回每日页后连续 8 步 星期None（日志里顶栏只剩
+            # 「星期」两个字）—— OCR 把「星期六」拆成「星期」+「六」两个框，或把日字读丢。
+            # 把「星期」框同一行右侧紧邻（<200px）的单字日名合并回来。
+            for it in items:
+                t = (it["t"] or "").strip()
+                if "星期" not in t or re.search(r"星期[一二三四五六日天]", t):
+                    continue
+                for it2 in items:
+                    if it2 is it:
+                        continue
+                    t2 = (it2["t"] or "").strip()
+                    if t2 in WEEKDAYS and abs(it2["cy"] - it["cy"]) < 50 \
+                            and -20 < (it2["cx"] - it["cx"]) < 200:
+                        day = WEEKDAYS[t2]
+                        break
+                if day is not None:
+                    break
         return week, day
 
     # ---------- 各页面处理 ----------
 
-    ACTION_BTNS = ("训练", "休息", "出行", "比赛")
+    ACTION_BTNS = ("训练", "休息", "出行", "比赛", "迎战")
 
     def _action_btn(self, items, frame):
         """右下角那排行动按钮（训练/休息/出行/比赛）。
@@ -1752,7 +2088,13 @@ class AutoTask(MyBaseTask):
         it = self._btn_in_area(items, self.ACTION_BTNS, frame)
         if it:
             return it
-        return self._btn_in_area(items, self.ACTION_BTNS, frame, exact=False)
+        # 子串兜底会误伤：「备战比赛」含「比赛」→ 被当成行动按钮
+        # （2026-12-24 15:53 实跑：第4周周二转场帧 '备战比赛 球场 Lv.6 …' 没有行动按钮，
+        #   却被 12 条判成每日页 → _do_daily 告警没有按钮 → 点中间）。
+        # 兜底匹配前先把这类长句滤掉。
+        bad = ("备战", "赛前", "战胜", "前往", "跳过", "开始", "目标", "点击")
+        rest = [it for it in items if not any(b in (it.get("t") or "") for b in bad)]
+        return self._btn_in_area(rest, self.ACTION_BTNS, frame, exact=False)
 
     def _shop_button(self, items, frame):
         """每日页的「商店」入口。
@@ -1876,9 +2218,25 @@ class AutoTask(MyBaseTask):
         #   以前这里没接入口，整轮一次店都没进过 → 精力药从来没买过。
         #   放在训练前：先把能补的精力补上，再决定练什么。
         if shop and self._want_shop(items, frame, shop):
-            self.shop_day = self._shop_day_key(items)
-            self.shop_week = (self.shop_day or "").split("-")[0] or None
-            self._click_btn(shop, f"[进商店 精力{self.stamina} 看货架]", frame)
+            day = self._shop_day_key(items)
+            self.shop_week = (day or "").split("-")[0] or None
+            # 2026-12-24：新版顶栏的商店入口用 _btn_center 会误定位到左边 150px 的
+            # 别的色块（日志「点击@(1299,213) 偏了148px」），点了没进店还白记一天。
+            # 这里直接点 OCR 框中心（商店图标文字本身）。
+            #
+            # 2026-12-24 16:16 / 16:18 实跑：点了「商店」页面却没切过去（每日页刚淡入
+            # 时这一下被吞了），旧代码在点之前就写 shop_day → 下一步看到 shop_day==day
+            # 直接判「今天已经处理过」→ 一整天不进店。改成：**真进了商店页才记账**
+            # （_do_shop 开头写入），没进去就下次再点，连点 3 次仍没进去才放弃今天。
+            pend = getattr(self, "shop_enter_pending", None)
+            n = (int(pend[1]) if pend and pend[0] == day else 0) + 1
+            self._click_item(shop, f"[进商店 精力{self.stamina} 看货架 第{n}次]")
+            if n >= 3:
+                self.shop_enter_pending = None
+                self.shop_day = day
+                self.log_warning(f"[商店] 连点 {n} 次「商店」都没进去 → 今天放弃进店")
+            else:
+                self.shop_enter_pending = (day, n)
             return True
         if not shop:
             day = self._day_key(items) or ""
@@ -1886,7 +2244,8 @@ class AutoTask(MyBaseTask):
                 self.log_info(f"每日页没找到「商店」按钮（本周期还没看过货架）"
                               f"｜文字 {[it['t'] for it in items][:12]}")
 
-        match = self._btn_in_area(items, ["比赛"], frame)
+        # 2026-12-24 大更新：比赛日右下按钮从「比赛」改叫「迎战」
+        match = self._btn_in_area(items, ["比赛", "迎战"], frame)
         if match:
             self._click_btn(match, "[比赛日-进赛前准备]", frame)
             return True
@@ -1907,6 +2266,10 @@ class AutoTask(MyBaseTask):
         enough = st >= need
         train = self._btn_in_area(items, ["训练"], frame)
         rest = self._btn_in_area(items, ["休息"], frame)
+        if rest is None:
+            # 2026-12-24 12:40 第6周周日：精确「休息」没认出来 → 走了出行。
+            # 先放宽到子串（「休息一天」/「休整」/「便当」），还找不到就存图诊断。
+            rest = self._btn_in_area(items, ["休息", "休整", "便当"], frame, exact=False)
         go = self._btn_in_area(items, ["出行"], frame)
 
         # 探笔记：2026-11-23 22:14 玩家反馈「周日没有检查笔记，直接去公园了」。
@@ -1940,11 +2303,18 @@ class AutoTask(MyBaseTask):
                                    f"{'（目标：周一到周六全练）' if must_train else ''}]", frame)
             return True
 
-        # 星期几属于 rest_days（默认周日）：玩家的口径是「周日的休息 = 去公园回精力」，
-        #   所以有出行入口就直接去，绝不点「休息」——休息只推进一天、不回精力。
-        if rest_only and go:
-            self._click_btn(go, f"[星期{wd} 休息日-出行去公园补精力 精力{st}/{self.stamina_max}]", frame)
-            return True
+        # 2026-12-24 大更新：周日不再去公园（地图没公园了），玩家口径「周日休息吃便当 +90 精力」。
+        #   有「休息」按钮就点它（休息 → 便当）；没有才退回出行。
+        if rest_only:
+            if rest:
+                self._click_btn(rest, f"[星期{wd} 休息日-休息吃便当 精力{st}/{self.stamina_max}]", frame)
+                return True
+            # 2026-12-24 实拍 131951_restday_w1d7.png：周日每日页根本没有「休息」按钮，只有「出行」。
+            #   吃便当的路径是 出行 → 湖边步道（精力+）→ 子页右侧「雪见便当」+90 精力（见 _do_trip）。
+            if go:
+                self.log_info(f"[休息日] 星期{wd} 每日页只有「出行」→ 进出行页选 湖边步道 → 雪见便当（吃便当回精力）")
+                self._click_btn(go, f"[星期{wd} 休息日-出行吃便当 精力{st}/{self.stamina_max}]", frame)
+                return True
 
         # 精力不足：先看能不能去公园（唯一能明显回精力的地方）
         if go and not enough:
@@ -2516,7 +2886,13 @@ class AutoTask(MyBaseTask):
         return True
 
     def _do_pretrain(self, items, frame):
-        """赛前准备：一律跳过比赛（玩家规则里从没打过比赛）。"""
+        """赛前准备：先翻过新版「雪原环境影响」教程弹窗，再一律跳过比赛。"""
+        # 2026-12-24 大更新：赛前准备会弹 3 页「雪原环境影响」教程，
+        # 教程期间「跳过比赛」是灰的，底部只有「下一页」可点。
+        it = self._find(items, ["下一页"])
+        if it:
+            self._click_btn(it, "[赛前教程-下一页]", frame)
+            return True
         it = self._find(items, ["跳过比赛"])
         if it:
             self._click_btn(it, "[跳过比赛]", frame)
@@ -2525,7 +2901,11 @@ class AutoTask(MyBaseTask):
         if it:
             self._click_btn(it, "[跳过]", frame)
             return True
-        self.log_warning("赛前准备页没找到「跳过比赛」，点屏幕中间")
+        it = self._find(items, ["前往比赛"])
+        if it:
+            self._click_btn(it, "[前往比赛-兜底]", frame)
+            return True
+        self.log_warning("赛前准备页没找到「下一页/跳过比赛」，点屏幕中间")
         self.click_relative(0.5, 0.5)
         return True
 
@@ -2632,8 +3012,13 @@ class AutoTask(MyBaseTask):
                 pool = non_avoid
 
         def _prefer_rank(c):
+            # 2026-12-24 实跑：配置写「掌落无声+」（带加号），卡面 OCR 读出来是「掌落无声」
+            # （没有加号）→ 旧的 `p in c["t"]` 永远不命中，偏好榜首形同虚设，
+            # 只能靠 min() 取列表第一个凑巧选中。比较时两边都去掉 +/＋ 再匹配。
+            ct = (c["t"] or "").replace("+", "").replace("＋", "")
             for i, p in enumerate(prefer):
-                if p in c["t"]:
+                pt = str(p).replace("+", "").replace("＋", "")
+                if pt and pt in ct:
                     return i
             return len(prefer)
 
@@ -2732,46 +3117,46 @@ class AutoTask(MyBaseTask):
         return True
 
     def _do_egg_machine(self, items, frame):
-        """超级扭蛋机：点可抓的机器（有次数的那台），否则退出。"""
+        """超级扭蛋机：点机器上的黄色投币按钮，否则退出。
+
+        2026-12-25 实跑（frame_0083）：旧版点的是标题文字「超级扭蛋机」@(789,144)——
+        标题根本不在按钮热区里，只是侥幸点中了机器本体。改点机器右下那颗黄色大按钮
+        （截图里约在 (0.57, 0.78)），找不到黄块再退回标题文字。
+        """
+        if frame is not None:
+            try:
+                h, w = frame.shape[:2]
+                x1, y1 = int(w * 0.42), int(h * 0.55)
+                x2, y2 = int(w * 0.75), int(h * 0.95)
+                sub = frame[y1:y2, x1:x2]
+                if sub.size:
+                    hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+                    m = cv2.inRange(hsv, np.array([18, 110, 170]), np.array([38, 255, 255]))
+                    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+                    cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    if cnts:
+                        c = max(cnts, key=cv2.contourArea)
+                        if cv2.contourArea(c) >= 1500 and cv2.moments(c)["m00"] > 0:
+                            M = cv2.moments(c)
+                            bx = x1 + M["m10"] / M["m00"]
+                            by = y1 + M["m01"] / M["m00"]
+                            self.log_info(f"点击「超级扭蛋机」黄色按钮 @({int(bx)},{int(by)}) [进入扭蛋选择]")
+                            self.click_relative(bx / w, by / h)
+                            return True
+            except Exception:
+                pass
         it = self._find(items, ["扭蛋"])
         if it:
-            self._click_item(it, "[进入扭蛋选择]")
+            self._click_item(it, "[进入扭蛋选择-退回标题文字]")
             return True
         return self._leave_top_right(items, frame, "[扭蛋机无可抓]")
 
-    def _do_enhance(self, items, frame):
-        """经理增益三选一：优先最高加成。"""
-        if self._click_confirm(items, frame):
-            return True
-        cands = self._all(items, r"\+\s*\d{2,}")
-        cands = [c for c in cands if 0.2 < c["cy"] / frame.shape[0] < 0.8]
-        best = None
-        strategy = (self._tuning().get("enhance") or {}).get("strategy")
-        if not strategy:
-            # yaml 没写就退回任务配置里的中文值（2026-11-26：这个键以前是摆设，
-            # 改了没反应；工作台「经理增益选哪个」会把两边一起写）
-            v = self.config.get("经理增益策略")
-            strategy = "first" if v == "第一个" else "max_bonus"
-        if cands:
-            # max_bonus=取加成最大；first=取第一个（配置化，改 yaml 就能换）
-            best = (max(cands, key=lambda c: _num(c["t"]) or 0)
-                    if strategy == "max_bonus" else cands[0])
-            self.log_info(f"经理增益（{strategy}）候选项: {[c['t'] for c in cands]}")
-        if best is None:
-            self.log_warning("没识别到加成数值，兜底点第一个选项")
-            card = self._all(items, r"训练|强化")
-            best = card[0] if card else None
-        if best:
-            self._click_item(best, "[最高加成]")
-            self.sleep(self.config.get("等待秒数"))
-            f2 = self._frame()
-            if f2 is not None:
-                self._click_confirm(self._texts(f2), f2)
-            return True
-        return False
-
-    TRIP_NAMES = ["散步", "划船", "野餐", "公园", "游戏厅", "餐厅", "步行街", "休息", "发呆"]
-    TRIP_FALLBACK = ["公园", "散步", "野餐", "划船", "餐厅", "步行街"]
+    TRIP_NAMES = ["散步", "划船", "野餐", "公园", "游戏厅", "餐厅", "步行街", "休息", "发呆",
+                  # 2026-12-24 大更新新地图（实拍 123127.png）：四张地点卡
+                  # + 湖边步道子页（后山鹿道/雾湖泛舟/雪见便当，玩家 12-24 口述：周日点
+                  #   湖边步道 → 右侧「雪见便当」= 吃便当 +90 精力）
+                  "林中小屋", "湖边步道", "渔港食堂", "商业街", "后山鹿道", "雾湖泛舟", "雪见便当"]
+    TRIP_FALLBACK = ["商业街", "步行街", "湖边步道", "公园", "散步", "野餐", "划船", "餐厅", "雪见便当"]
     # 公园子页的兜底顺序。玩家 2026-11-23：「周日的休息指的就是去公园」——
     # 休息日的唯一目的就是把精力补回来，所以标签读不到数值时也要先挑野餐（大量恢复），
     # 而不是按地点顺序挑散步。原表是 公园>散步>野餐>划船，进子页后会把散步排到野餐前。
@@ -2868,6 +3253,17 @@ class AutoTask(MyBaseTask):
                 if name == "精力":
                     gap = self._gap()
                     st = self._gain(t, "精力")
+                    if st <= 0:
+                        # 2026-12-24 实跑：同页有「随机属性上限+100」「恢复精力」「获得零用钱」
+                        # —— 带数字的选项触发数值打分，而「恢复精力」没写数字，旧逻辑算成 0，
+                        # 直接输给属性档。按 symbol_gain 的小档（默认 30）兜底估值，
+                        # 让 精力 > 属性 的配置优先级仍然生效；精力已满时下面 eff<=0 照样跳过。
+                        pair = (cfg.get("symbol_gain") or {}).get("精力")
+                        try:
+                            st = int(pair[0]) if pair and len(pair) >= 2 \
+                                else int(self.SYMBOL_GAIN.get("精力", (30, 70))[0])
+                        except (TypeError, ValueError):
+                            st = 30
                     at = self._gain(t, "属性")
                     if not at and any(k in t for k in self._keywords("属性")):
                         at = 1
@@ -2937,6 +3333,23 @@ class AutoTask(MyBaseTask):
         if w:
             return f"{w}-?"
         return "?"
+
+    def _shop_day_same(self, stored, now):
+        """「今天进过店」的比对：星期几读不到时（转场帧）按同周-?- 算同一天。
+
+        2026-12-25 实跑：周结算后第一帧每日页顶栏 `第6周 星期None`（实际已是第7周周一），
+        进店出来下一帧读 `第7周 星期None` —— 两个键一个 `6-?` 一个 `7-?` 对不上，
+        同一天进了两次店。规则：当前帧星期几读不到（`N-?`）时，同周就算同一天。
+        反过来（账上记的是 `7-?`、当前读到明确的 `7-3`）不能算同一天：那多半是
+        转场帧进的店，到了收尾期第 3 天还要再进一次。
+        """
+        if not stored or not now:
+            return False
+        if stored == now:
+            return True
+        sw = stored.split("-", 1)[0]
+        nw, nd = now.split("-", 1)
+        return sw == nw and nd == "?"
 
     def _goal_cfg(self):
         """玩家三条终局目标的配置（strategy.yaml → tuning.goal）。"""
@@ -3035,7 +3448,7 @@ class AutoTask(MyBaseTask):
         # （玩家 2026-11-28：「关星期几什么事啊」，见 _shop_day_key 注释）
         day = self._shop_day_key(items)
         _, wd_read = self._read_week(items)
-        if self.shop_day is not None and self.shop_day == day:
+        if self.shop_day is not None and self._shop_day_same(self.shop_day, day):
             return self._shop_verdict(items, False, "今天已经处理过（进过店，或按规则跳过）")
 
         # 玩家 2026-11-23 12:47：「周日就不要去商店了，周日能逛公园回复，
@@ -3056,6 +3469,9 @@ class AutoTask(MyBaseTask):
         wk, _ = self._read_week(items)
         if wk is not None and wk >= end_week:
             force_days = [int(x) for x in (shop_cfg.get("endgame_days") or [1, 3])]
+            # 星期几读不到（周结算后的转场帧）时也进一次：这一帧的周次可能是上一周，
+            # 记录键先按降级键落账，进店后 `_do_shop` 会用商店页顶栏的周次校正，
+            # 配合 `_shop_day_same` 保证同一天不会进第二次（2026-12-25 实跑）。
             if wd_read is None or wd_read in force_days:
                 self._shop_enter_reset()     # 新的一次进店：件数/名单/拖拽全部清零
                 return self._shop_verdict(
@@ -3117,14 +3533,25 @@ class AutoTask(MyBaseTask):
         return ok
 
     def _place_tag(self, n, items, frame):
-        """取某个出行地点名下方那行收益标签（精力+/属性+/笔记 …）。"""
+        """取某个出行地点名附近的全部收益标签（精力+/属性+/笔记 …），按从上到下用空格拼起来。
+
+        2026-12-24 玩家：湖边步道子页「中间是少量精力和属性，右边是大量精力」——
+        一张卡上有两行标签（如「精力+30」「属性+20」）。旧版只返回第一行，属性被丢，
+        没法按缺口算「中间 vs 右边哪个划算」。现在把周围所有含收益关键字的行都收起来，
+        交给 _reward_key 一起解析（它本来就读「精力」+「属性」两个数值）。
+        """
         h, w = frame.shape[:2]
+        hits = []
         for it in items:
-            if abs(it["cx"] - n["cx"]) < w * 0.14 and 0 < it["cy"] - n["cy"] < h * 0.22:
-                t = it["t"].replace("＋", "+")
-                if any(k in t for k in self.GAIN_KEYS):
-                    return t
-        return ""
+            if it is n or abs(it["cx"] - n["cx"]) >= w * 0.14:
+                continue
+            if not (0 < it["cy"] - n["cy"] < h * 0.22):
+                continue
+            t = it["t"].replace("＋", "+")
+            if any(k in t for k in self.GAIN_KEYS):
+                hits.append((it["cy"], it["cx"], t))
+        hits.sort()
+        return " ".join(t for _, _, t in hits)
 
     def _do_trip(self, items, frame):
         """周末出行：笔记 > 训练项 > 未溢出的精力 > 属性 > 零用钱，游戏厅排除。
@@ -3137,6 +3564,35 @@ class AutoTask(MyBaseTask):
         而同时存在「精力+30 且属性+」的选项 —— 那 49 点溢出是白扔的。
         现在统一走 `_reward_key`：先把精力按缺口截断，打平再看属性。
         """
+        # 断点续跑直接落在出行页（没有经过每日页的「出行」点击）：周六且今天还没探过
+        #   → 也按探笔记处理（进商业街看扭蛋），否则会被当成普通出行乱选地点。
+        _wk, _wd, _dk = 0, 0, None
+        try:
+            _wk, _wd = self._read_week(items)
+            _dk = self._day_key(items)
+            # 2026-12-24 13:10 玩家纠正：周日吃便当的路径是
+            #   每日页「出行」→ 出行页点「湖边步道」(精力+) → 子页右侧「雪见便当」(吃便当回精力)；
+            #   13:19 实测子页里还有「后山鹿道(零用钱+)」「雾湖泛舟(属性+)」，旧逻辑按标签打分
+            #   挑了左边的雾湖泛舟，便当完全没吃到。现在周日对「雪见便当/湖边步道」直接按
+            #   满额精力档打分；同时把周日出行页每一屏的文字都存图记下来，便于核对子页文案。
+            if _wd == 7:
+                sig = tuple(sorted(i["t"] for i in items if i["t"] in self.TRIP_NAMES)) + (len(items),)
+                seen = getattr(self, "_sunday_trip_sigs", None)
+                if seen is None:
+                    seen = self._sunday_trip_sigs = set()
+                if _dk and sig not in seen:
+                    seen.add(sig)
+                    p = self._shot(frame, f"sunday_trip_w{_wk}d{_wd}")
+                    self.log_info(f"[周日出行页] 存图 {p}｜文字 "
+                                  + str([(i["t"], int(i["cx"]), int(i["cy"])) for i in items]))
+            _pdays = [int(x) for x in ((self._tuning().get("trip") or {}).get("probe_days") or [6])]
+            if (not self.trip_probe and _dk and self.trip_probe_done != _dk
+                    and _wd in _pdays and getattr(self, "trip_probe_retry", 0) < 3):
+                self.trip_probe = True
+                self.log_info(f"[探笔记] 当前已在出行页（{_dk}）→ 直接按探笔记处理")
+        except Exception:
+            pass
+
         # 真的进到出行页 → 本次探笔记才算数（这才是「探过」的定义，见 _do_daily）。
         if self.trip_probe:
             dk = self._day_key(items)
@@ -3177,7 +3633,7 @@ class AutoTask(MyBaseTask):
         #   没笔记 → 立刻退出回每日页，改走训练。
         if self.trip_probe:
             self.trip_probe = False
-            walk = next((n for n in names if n["t"] == "步行街"), None)
+            walk = next((n for n in names if n["t"] in ("步行街", "商业街")), None)
             if walk:
                 # 玩家 2026-11-23 21:01 确认：笔记不在出行页的地点标签上，而在
                 # 「步行街 → 扭蛋三选一」里出现【笔记 / 继承】。步行街标签原文是
@@ -3214,6 +3670,9 @@ class AutoTask(MyBaseTask):
             # 「任何具体精力档之上、技能之下」—— 进去子页再按同一套规则挑档。
             if n["t"] == "公园" and gap > 10 and key[0] < 3:
                 key = (2, max(gap, 999), 0, 0)
+            # 2026-12-24 玩家纠正：湖边步道子页和以前的公园子页一样，**不要强制偏好**——
+            #   中间「雾湖泛舟」= 少量精力+属性，右边「雪见便当」= 大量精力，按实际精力缺口
+            #   交给 _reward_key 统一规划（精力溢出部分不算，打平看属性）。所以这里不写特判。
             val = self._key_value(key)
             self.log_info(f"出行地点「{n['t']}」标签「{tag}」档位{key} → {val:.1f}"
                           f"（精力缺口 {gap}）")
@@ -3271,6 +3730,8 @@ class AutoTask(MyBaseTask):
     #   不买：紫色白色杂项、效率等级书（性价比极低）、超过 50 元的回精力道具
     SHOP_CATS = (
         ("free",    ("馈赠", "红包", "免费")),
+        # 2026-12-25 玩家：三明治 / 补给箱（买东西中途随机刷出）都可以买，不分周次
+        ("random",  ("三明治", "三明冶", "三明志", "补给箱")),
         ("milk",    ("牛奶", "特训")),
         # 「摇摆专属饮料」名字里带「饮料」，必须排在 stamina 之前，否则被当成回精力药
         ("sway",    ("摇摆",)),
@@ -3283,7 +3744,15 @@ class AutoTask(MyBaseTask):
     )
     # 不是商品名的词：数量、上新、按钮、tab、价格单位
     SHOP_NON_ITEM = ("剩余", "上新", "天后", "购买", "关闭", "使用", "比赛",
-                     "商店", "能力详情", "元", "零用钱")
+                     "商店", "能力详情", "元", "零用钱",
+                     # 2026-12-24 15:28/15:37 实跑：左侧常驻 NPC 促销气泡的文字被当成
+                     # 0 元商品混进计划（「还差9余：」「品就能领免费赠品啦！」），
+                     # 点了必然等不到匹配的详情面板，白耗步数。
+                     # 注意：别把「补给箱」整个拦掉 —— 「神秘补给箱」本身可能是 0 元的
+                     # 赠送商品（玩家 2026-12-24 确认），该按 0 元买下；
+                     # 气泡碎片用 _shop_name_bad（标点/口语句首）过滤。
+                     "就能领", "免费赠品", "还差", "小礼物", "今天想挑", "光顾",
+                     "偷偷告诉你", "再买", "常客")
 
     def _shop_kind(self, name):
         """商品名 → 类别。认不出来返回 other（=不买）。"""
@@ -3313,7 +3782,12 @@ class AutoTask(MyBaseTask):
         # 必须取**名字下方**最近的那条「剩余」：第二行卡片的正上方 110px 也有第一行的
         # 「剩余」，按绝对距离取会取到上一行，于是把上一行的价格算到这一行头上
         # （实测「特调专属饮料+」100 被读成上面那件的 130）。
-        below = [sy for sy in stocks if sy > item["cy"] - 20]
+        # 2026-12-25 实跑（第7周周一 frame_0642）：第一行「精力饮料++」的「剩余」被左侧
+        # NPC 气泡打断没认出来，锚点一路落到**下一行**「老板的馈赠」的「剩余：1」上，
+        # 又把那件 0 元的价格当成它的 → 70 元的饮料被读成 0 元 free，满精力还买下。
+        # 名字→本卡「剩余」≈4.5~5.5 个字高；超过 7 个字高一定是下一行卡片的。
+        below = [sy for sy in stocks
+                 if item["cy"] + 0.5 * h < sy < item["cy"] + 7.0 * h]
         anchor = min(below) if below else None
         best, best_d = None, 1e9
         for it in items:
@@ -3337,10 +3811,54 @@ class AutoTask(MyBaseTask):
                 dy = it["cy"] - item["cy"]
                 if dy < -0.8 * h or dy > 6.5 * h:
                     continue
+                # 没有「剩余」锚点时，货架上的库存数字（剩余：1/2 被 OCR 拆成孤零零的
+                # 「1」）会落在名字下方 ~4.5 个字高处：库存只会是 1~3，真价格没有 1~3 元
+                # 的（0 元馈赠算 0，仍放行）→ 跳过 1~3 的裸数字（2026-12-25 frame_0569）。
+                if "元" not in t and 1 <= val <= 3:
+                    continue
             d = abs(it["cy"] - item["cy"]) + abs(it["cx"] - item["cx"]) * 0.5
             if d < best_d:
                 best, best_d = val, d
         return best
+
+    def _shop_on_shelf(self, it, frame_h):
+        """OCR 框是不是在货架卡片区（x 17%~60%）。
+
+        左 ~17% 是 NPC 立绘/促销气泡（「还差9件」「今天想挑点什么？」），
+        右 60% 之后是商品详情面板（标题、效果「精力+45」、黄色价格按钮 50）。
+        2026-12-25 实跑：没排除右侧面板时，「精力+45」「精力饮料+」被当成货架商品
+        混进计划，还按面板按钮价算了钱。frame_h 未知时不做过滤。
+        """
+        if not frame_h:
+            return True
+        fx = it["cx"] / (float(frame_h) * 16.0 / 9.0)
+        return 0.17 <= fx <= 0.60
+
+    def _shop_sold_out(self, items, item, frame_h=None):
+        """该商品卡是不是已经卖光（「已售罄」/「剩余：0」）。
+
+        2026-12-25 实跑（第6周周五 frame_0569）：货架第二行「神秘补给箱」「老板的馈赠+」
+        已卖光 —— 名字下方写着「剩余：0」+ 黑色「已售罄」。旧版照旧排进购买名单，
+        点开详情面板却停在上一件（精力饮料+）→ 标题对不上 → 补点/重试 → 白耗十几步。
+        判据：同列（|Δx|<0.09 帧高）、名字下方 0.10~0.26 帧高内出现「售罄/售完」，
+        或那一行是「剩余：0」。
+        """
+        fh = float(frame_h or item["b"].height * 27 or 900)
+        for it in items:
+            t = (it.get("t") or "").replace(" ", "")
+            if not t:
+                continue
+            if abs(it["cx"] - item["cx"]) > 0.09 * fh:
+                continue
+            dy = it["cy"] - item["cy"]
+            if not (0.10 * fh < dy < 0.26 * fh):
+                continue
+            if "售罄" in t or "售完" in t:
+                return True
+            if "剩余" in t or "剩佘" in t:
+                if re.search(r"[：:]\s*0\s*$", t):
+                    return True
+        return False
 
     def _shop_offers(self, items, frame):
         """把商店货架 OCR 聚合成 [{name, kind, price, item}]。
@@ -3351,16 +3869,24 @@ class AutoTask(MyBaseTask):
           顶部「上新时间 7天后」，右上角 X，底部 tab「比赛 / 商店 / 能力详情」。
         """
         offers = []
+        _sh = getattr(frame, "shape", None)
+        fh = _sh[0] if _sh is not None else None
         for it in items:
             t = (it["t"] or "").strip()
             if not t or len(t) < 2:
                 continue
             if any(k in t for k in self.SHOP_NON_ITEM):
                 continue
+            if self._shop_name_bad(t):
+                continue
             if re.fullmatch(r"[\d\s\.\+\-%]+", t):   # 纯数字 = 价格，不是商品
+                continue
+            if not self._shop_on_shelf(it, fh):
                 continue
             kind = self._shop_kind(t)
             price = self._shop_price(items, it)
+            if self._shop_sold_out(items, it, fh):
+                continue          # 已售罄 / 剩余：0 → 点开也不会切详情，别排进名单
             if price == 0:
                 # 玩家 2026-11-28：「第四周第一天进了商店，但是 0 元的东西没有买」。
                 # 0 元是本次训练专属的馈赠，白送就必须拿 —— 名字往往叫
@@ -3396,14 +3922,22 @@ class AutoTask(MyBaseTask):
             t = (it.get("t") or "").strip()
             if len(t) < 3 or any(k in t for k in self.SHOP_NON_ITEM):
                 continue
+            if self._shop_name_bad(t):
+                continue
             if re.fullmatch(r"[\d\s\.\+\-%①-⑳]+", t):
+                continue
+            if self._shop_sold_out(items, it):
                 continue
             if self._shop_price(items, it) == 0:
                 out.append(t)
         return out
 
-    # 货架区域（相对坐标）：滚动前后只比这一块，顶栏金币/精力在闪，会污染位移估计
-    SHELF_BOX = (0.10, 0.14, 0.66, 0.93)
+    # 货架区域（相对坐标）：滚动前后只比这一块，顶栏金币/精力在闪，会污染位移估计。
+    # 2026-12-24 大更新：新版商店左侧常驻角色立绘 + 黑色「常客回馈」提示条 +
+    # 左下「上新时间」按钮，旧 ROI (0.10,0.14,0.66,0.93) 里不动的元素占比太大，
+    # phaseCorrelate 相关度掉到 0.2 以下 → 明明滚了却报 0px、误判「到底了」。
+    # 收窄到中间两列卡片区，避开立绘/提示条/上新时间/右页详情面板。
+    SHELF_BOX = (0.30, 0.24, 0.58, 0.82)
 
     def _shelf_shift(self, f0, f1):
         """两帧之间货架区的垂直位移（像素，正数=内容往上走了，即看到了下面的商品）。
@@ -3456,9 +3990,13 @@ class AutoTask(MyBaseTask):
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
         for c in cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
             bx, by, bw, bh = cv2.boundingRect(c)
-            if bw < 0.20 * w or bh < 0.040 * h:
+            # 2026-12-24 大更新：新版详情面板的黄色购买按钮变窄变高，
+            # 实测 240x81（0.15w × 0.09h，宽高比 2.96）——旧判据
+            # bw>=0.20w 且 4.0<ratio<8.0 全部拦掉，导致每件商品都判
+            # 「没等到匹配的详情面板」、0 件购买。放宽尺寸/比例下限。
+            if bw < 0.12 * w or bh < 0.045 * h:
                 continue
-            if 4.0 < bw / max(bh, 1) < 8.0 and cv2.contourArea(c) >= bw * bh * 0.60:
+            if 2.0 < bw / max(bh, 1) < 8.0 and cv2.contourArea(c) >= bw * bh * 0.55:
                 return True
         return False
 
@@ -3639,14 +4177,19 @@ class AutoTask(MyBaseTask):
         except (TypeError, ValueError):
             wk = None
         endgame = wk is not None and wk >= int(cfg.get("endgame_week", 7))
+        # 2026-12-25 玩家：属性道具（属性秘籍）和教科书都从第 6 周起可以买，
+        # 且第 6 周起「不限价、不留底」（之前的 80/120 上限全部取消）。
+        attr_week = int(cfg.get("attr_from_week", 6))
+        attr_open = wk is not None and wk >= attr_week
         if endgame:
-            # 收尾期只买加属性的：0 元馈赠（白拿）+ 属性秘籍 + 摇摆饮料（属性 +25~35）。
-            # 教科书 / 护符 / 器材类 / 精力药都不加属性，不买（玩家 2026-11-28）。
-            order = cfg.get("endgame_order") or ["free", "stat", "sway"]
+            # 收尾期只买加属性的 + 第 6 周放开的教科书 + 随机刷出的三明治/补给箱；
+            # 器材暴击 / 护符一律不买（玩家 2026-12-25）。
+            order = cfg.get("endgame_order") or ["free", "random", "stat", "book", "sway"]
         else:
-            # 第 7 周前：秘籍/教科书/护符一律不买 —— 钱要留给笔记和精力药
-            # （玩家 2026-11-28：第一周第一天买了个 100 元的弹跳秘籍，只剩 90 块）。
-            order = cfg.get("order") or ["free", "milk", "stamina", "sway", "manual"]
+            # 第 6 周前：属性秘籍/教科书不买（玩家 2026-11-28：第一周第一天买了个
+            # 100 元的弹跳秘籍，只剩 90 块）；器材暴击、护符永远不买。
+            order = cfg.get("order") or ["free", "random", "milk", "stamina",
+                                         "sway", "manual", "book", "stat"]
         st = self.stamina
         eq = getattr(self, "last_equip_count", 0) or 0
 
@@ -3655,14 +4198,15 @@ class AutoTask(MyBaseTask):
         # 0 元馈赠不花钱，永远放行；读不到金币时不敢乱花，跳过付费项。
         # 本轮已经拿到笔记 → 不用再为笔记留底（玩家 2026-11-27）。
         # 收尾期（第 7 周起）钱花完就花完，不再留底（玩家 2026-11-28）。
-        keep = 0 if (endgame or getattr(self, "notes_done", False)) else int(
+        # 第 6 周起（attr_open）不再留底 —— 玩家 2026-12-25：「120 是啥？第六周后都不要限制」。
+        keep = 0 if (endgame or attr_open or getattr(self, "notes_done", False)) else int(
             cfg.get("keep_gold", self.GOLD_KEEP))
         gold = sim["gold"] if "gold" in sim else getattr(self, "gold", None)
 
         def payable(o):
             """买完之后金币仍要 ≥ keep（玩家 2026-11-27 的口径：不是买之前够，是买完还够）。"""
-            if o["kind"] == "free":
-                return True
+            if o["kind"] in ("free", "random"):
+                return True        # 0 元馈赠 / 随机刷出的三明治、补给箱：看到就买
             price = o["price"]
             if price is None and endgame:
                 # 收尾期钱要花光：价格没读到也敢点，买贵了也不过是把剩下的钱花掉
@@ -3730,17 +4274,24 @@ class AutoTask(MyBaseTask):
             # `rule.get("on")` 永远读不到 → 之前的 on:false 全是摆设。改用 enabled，
             # 同时兼容历史文件里被解析成 True 键的写法。
             enabled = rule.get("enabled", rule.get(True, rule.get("on", True)))
-            if cat in ("stat", "book", "charm") and not endgame:
-                # 玩家 2026-11-28：第一周第一天就花 100 买「弹跳秘籍」，只剩 90 块 ——
-                # 第 7 周前不许碰属性道具，钱要留给笔记继承和精力药。
-                if any(o["kind"] == cat for o in offers):
-                    self.log_info(f"货架上有属性道具（{cat}），但现在是第 {wk} 周"
-                                  f"（< {cfg.get('endgame_week', 7)}）→ 不买，钱留着")
+            if cat in ("crit", "charm"):
+                # 玩家 2026-12-25：器材暴击和护符（表情一致）不买了，任何周次都不碰
                 continue
-            if endgame and cat in ("stat", "sway"):
-                # 收尾期只买**真加属性的**：属性秘籍、摇摆专属饮料（推荐属性 +25~35）。
-                # 玩家 2026-11-28：「护符不加属性，加精力/加成功率的都不用买了」
-                # → 教科书（训练等级）、护符（表情一致）、器材暴击、器材手册、精力药一律不碰。
+            # 属性秘籍 / 教科书：第 6 周起可以买（且不限价、不留底）。
+            attr_ready = cat in ("stat", "book") and attr_open
+            if cat in ("stat", "book") and not (endgame or attr_open):
+                # 玩家 2026-11-28：第一周第一天就花 100 买「弹跳秘籍」，只剩 90 块 ——
+                # 第 6 周前不许碰属性道具和教科书，钱要留给笔记继承和精力药。
+                if any(o["kind"] == cat for o in offers):
+                    self.log_info(f"货架上有「{cat}」（{'属性秘籍' if cat == 'stat' else '教科书'}），"
+                                  f"但现在是第 {wk} 周（第 {attr_week} 周起才买）→ 不买，钱留着")
+                continue
+            if cat == "random":
+                # 三明治 / 补给箱：买东西中途随机刷出，看到就买（不分周次）
+                enabled = True
+            if (endgame and cat in ("stat", "sway", "book")) or attr_ready:
+                # 收尾期 / 第 6 周起：属性秘籍、教科书、摇摆专属饮料（推荐属性 +25~35）。
+                # 规则 enabled=false 只是默认关，这里显式放开；第 6 周起不限价、不留底。
                 enabled = True
             if enabled is False:
                 continue
@@ -3748,9 +4299,12 @@ class AutoTask(MyBaseTask):
             if cat == "stat":
                 # 「精力上限+」被归进 stat 只是为了不当成精力药买，它加的是精力条不是属性
                 pool = [o for o in pool if "精力上限" not in o["name"]]
-            # 同一次进店里同一个名字试满 2 次（点开对不上 / 买失败）就别再点它
+            # 同一次进店里同一个名字试满 2 次（点开对不上 / 买失败）就别再点它；
+            # 冻结/无法购买的商品整轮记住，绝不重复规划（2026-12-24）
             tried = getattr(self, "shop_tried_names", None) or {}
-            pool = [o for o in pool if (tried.get(o["name"]) or 0) < 2]
+            frozen = getattr(self, "shop_frozen_names", None) or set()
+            pool = [o for o in pool if (tried.get(o["name"]) or 0) < 2
+                    and o["name"] not in frozen]
             if not pool:
                 continue
             # 便宜的优先；读不到价格的排最后（不敢乱花）
@@ -3776,8 +4330,8 @@ class AutoTask(MyBaseTask):
 
             o = pool[0]
             cap = rule.get("max_price")
-            if endgame:
-                cap = None        # 收尾期不限价：钱花不完就浪费了
+            if endgame or attr_ready or cat == "random":
+                cap = None        # 收尾期/第 6 周起不限价；随机刷出的三明治/补给箱也不限价
             if cap is not None and o["price"] is not None and o["price"] > float(cap):
                 self.log_warning(f"「{o['name']}」{o['price']} 元 > 上限 {cap} 元 → 不买")
                 continue
@@ -3802,6 +4356,22 @@ class AutoTask(MyBaseTask):
           ✅ 老板的馈赠 / 馈赠+（标价 0，零用钱 +80，白拿）
           ❌ 紫色/白色杂项、效率等级书（性价比极低）、高价回精力道具
         """
+        # 真站到商店页了 → 把「今天进过店」记到账上（见 _do_daily 进店那段：进店前
+        # 不记账，免得点了没进去也把当天算成处理过）。用点击时记下的日键，不用商店页
+        # 自己的 _shop_day_key —— 商店页顶栏读不到星期X，会变成「第N周-?」对不上。
+        pend = getattr(self, "shop_enter_pending", None)
+        if pend:
+            self.shop_day = pend[0]
+            self.shop_enter_pending = None
+        # 2026-12-25 实跑：周结算后第一帧每日页顶栏还挂着「第6周 星期None」，点进商店
+        # 商店页顶栏已是「第7周」—— 商店页的周次更新、更准，用它校正记账键和 shop_week
+        # （否则 endgame/attr_from_week 都拿旧周次算，出门后还按「7-?」对不上再进一次）。
+        w_shop, d_shop = self._read_week(items)
+        if w_shop is not None:
+            self.shop_week = str(w_shop)
+            self.shop_day = f"{w_shop}-{d_shop}" if d_shop else f"{w_shop}-?"
+        if d_shop is not None:
+            self.shop_weekday = d_shop
         cfg = self._tuning().get("shop") or {}
         # 断点续跑时 JSON 恢复回来的是 list，统一成 set 才能 add
         if not isinstance(getattr(self, "shop_bought_cats", None), set):
@@ -3821,13 +4391,14 @@ class AutoTask(MyBaseTask):
         except (TypeError, ValueError):
             _wk = None
         endgame = _wk is not None and _wk >= int(cfg.get("endgame_week", 7))
-        if endgame:
-            keep = 0      # 第 7 周起钱要花光（玩家 2026-11-28）
+        attr_open = _wk is not None and _wk >= int(cfg.get("attr_from_week", 6))
+        if endgame or attr_open:
+            keep = 0      # 第 6 周起不留底（玩家 2026-12-25）；第 7 周起收尾期清钱（2026-11-28）
         if first_scan:
             self.log_info("商店货架 " + "；".join(
                 f"{o['name']}[{o['kind']}]={o['price']}" for o in offers)
                 + f"｜精力 {self.stamina}｜金币 {getattr(self, 'gold', None)}"
-                  f"（留底 {keep}{'，收尾期清钱' if endgame else ('，笔记已到手' if not keep else '')}）"
+                  f"（留底 {keep}{'，第%d周起清钱' % int(cfg.get('attr_from_week', 6)) if keep == 0 and (endgame or attr_open) else ('，笔记已到手' if not keep else '')}）"
                   f"｜星期{getattr(self, 'shop_weekday', None)}")
             if cfg.get("snapshot", True):
                 self._shot(frame, "shop")
@@ -3892,12 +4463,36 @@ class AutoTask(MyBaseTask):
             return [], None
         return self._shop_offers(self._texts(f), f), f
 
-    @staticmethod
-    def _shop_core(name):
+    # OCR 常把商品名读成繁体/近形字（2026-12-24 实跑：货架「器材手册」↔ 面板「器材手冊」；
+    # 货架「自神的训练手册」↔ 面板「白神的训练手册」）。比对前统一成简体/正字。
+    SHOP_OCR_FIX = str.maketrans("冊饋贈練習書記錄筆補", "册馈赠练习书记录笔补")
+
+    @classmethod
+    def _shop_core(cls, name):
         """商品名的比对用「去掉 ±/奇妙/空白 的核心字」，OCR 常把前后缀读丢或读错。"""
         t = re.sub(r"[+\-＋－\s]", "", name or "")
-        t = t.replace("奇妙", "")
+        t = t.translate(cls.SHOP_OCR_FIX).replace("奇妙", "").replace("自神", "白神")
         return t
+
+    SHOP_BAD_PUNCT = re.compile(r"[：:，,。\.！!？?；;、…]")
+
+    def _shop_name_bad(self, t):
+        """显然不是货架商品名的文字：NPC 促销气泡被 OCR 切出来的碎片。
+
+        2026-12-24 16:04 实跑：气泡「偷偷告诉你，再买1件我就送你一个神秘补给箱啦！」
+        被切成「一个神秘补余：」并被读成 0 元商品排进计划 → 点它的文字坐标，
+        实际点中了下面的「全能饮料」卡片 → 详情对不上 → 白耗七八步。
+        """
+        t = (t or "").strip()
+        if not t:
+            return True
+        if self.SHOP_BAD_PUNCT.search(t):
+            return True
+        if t.startswith(("一个", "一件", "偷偷", "再买", "还差", "我就要", "送你")):
+            return True
+        if any(k in t for k in ("送你", "就送", "领免费", "赠品", "偷偷")):
+            return True
+        return False
 
     def _shop_match(self, offers, name):
         """在当前这一屏里找计划中的那件（名字模糊匹配，返回 offer 或 None）。
@@ -3922,7 +4517,7 @@ class AutoTask(MyBaseTask):
                     best = o
         return best
 
-    def _shop_free_name_offer(self, items, name):
+    def _shop_free_name_offer(self, items, name, frame_h=None):
         """0 元馈赠兜底：在当前这一帧的 OCR 文本里**只按名字**找那张卡。
 
         玩家 2026-12-14 抽查：第 6 周 0 元「白神的笔记」进了购买名单却没买。
@@ -3939,6 +4534,12 @@ class AutoTask(MyBaseTask):
             t = (it.get("t") or "").strip()
             if not t or len(t) < 2 or any(k in t for k in self.SHOP_NON_ITEM):
                 continue
+            if self._shop_name_bad(t):
+                continue
+            if not self._shop_on_shelf(it, frame_h):
+                continue      # 右侧详情面板的标题/效果文字不算货架卡
+            if self._shop_sold_out(items, it, frame_h):
+                continue      # 已售罄（剩余：0）的不算——点开详情不会切过来
             tc = self._shop_core(t).replace("自神", "白神")
             if tc == core or (len(tc) >= 2 and len(core) >= 2 and (tc in core or core in tc)):
                 return {"name": name, "kind": "free", "price": 0, "item": it}
@@ -3954,19 +4555,72 @@ class AutoTask(MyBaseTask):
         offers_now, frame = self._shop_screen()
         if frame is None:
             return False
+        # 2026-12-25 玩家：三明治 / 补给箱会在买东西中途随机刷出 —— 开逛前扫的那一遍
+        # 没有它们，买着买着刷出来就要能顺手买。每步都看一眼本屏，有新的 random/free
+        # 就插到名单最前面（已买过/试满/冻结的跳过；买成会把 tried 记到 99 防重复）。
+        tried0 = getattr(self, "shop_tried_names", None) or {}
+        frozen0 = getattr(self, "shop_frozen_names", None) or set()
+        planned = {o.get("name") for o in todo}
+        extra = []
+        for o in offers_now:
+            n = o.get("name")
+            if o.get("kind") not in ("free", "random") or n in planned:
+                continue
+            if n in frozen0 or (tried0.get(n) or 0) >= 2:
+                continue
+            extra.append({"name": n, "price": o.get("price"), "kind": o.get("kind"),
+                          "why": "随机刷出"})
+            planned.add(n)
+        if extra:
+            self.log_info("[商店] 中途刷出可买商品 → 加进名单最前："
+                          + "；".join(f"{x['name']}({x['price']}元/{x['kind']})" for x in extra))
+            todo[0:0] = extra
         # 0 元馈赠价格 OCR 常读丢 → offers 里没有它；按名字在当前帧文本里兜底找一次
         free_items = self._texts(frame) if any(
-            (o.get("kind") == "free" and self._shop_match(offers_now, o["name"]) is None)
+            (o.get("kind") in ("free", "random")
+             and self._shop_match(offers_now, o["name"]) is None)
             for o in todo) else None
         for i, o in enumerate(todo):
             hit = self._shop_match(offers_now, o["name"])
             if hit is None and o.get("kind") == "free" and free_items is not None:
-                hit = self._shop_free_name_offer(free_items, o["name"])
+                hit = self._shop_free_name_offer(free_items, o["name"],
+                                                 (getattr(frame, "shape", None) or (None,))[0])
                 if hit is not None:
                     self.log_info(f"[商店] 0 元「{o['name']}」本帧价格读丢，按名字定位救回")
             if hit is not None:
-                todo.pop(i)
-                return self._shop_try_buy(o, o.get("why") or "list", hit)
+                # 2026-12-24 15:52 实跑：点「器材手册」弹出的详情却是「神秘补给箱」。
+                # 玩家指出：买掉一件后货架会重排、商品位置会变。OCR 定位用的帧和真正
+                # 点击之间隔着一次 OCR（~0.5s），若这时正赶上重排/回弹，坐标就落到别件上。
+                # 所以点之前再抓一帧确认目标还在原处，用最新帧的坐标点；不在了下一步重扫。
+                offers2, frame2 = self._shop_screen()
+                hit2 = None
+                if frame2 is not None:
+                    hit2 = self._shop_match(offers2, o["name"])
+                    if hit2 is None and o.get("kind") == "free":
+                        hit2 = self._shop_free_name_offer(
+                            self._texts(frame2), o["name"],
+                            (getattr(frame2, "shape", None) or (None,))[0])
+                if hit2 is None:
+                    self.log_warning(f"[商店] 「{o['name']}」刚定位到又不见了（货架在重排）→ 下一步重扫")
+                    return False
+                dx = abs(hit2["item"]["cx"] - hit["item"]["cx"])
+                dy = abs(hit2["item"]["cy"] - hit["item"]["cy"])
+                if dx > 4 or dy > 4:
+                    self.log_info(f"[商店] 「{o['name']}」位置刚变了 "
+                                  f"({int(hit['item']['cx'])},{int(hit['item']['cy'])})→"
+                                  f"({int(hit2['item']['cx'])},{int(hit2['item']['cy'])})，用新坐标点")
+                hit = hit2
+                ok = self._shop_try_buy(o, o.get("why") or "list", hit)
+                tried = getattr(self, "shop_tried_names", None) or {}
+                n_tried = tried.get(o["name"], 1)
+                if ok or n_tried >= 99 or n_tried >= 2:
+                    todo.pop(i)
+                else:
+                    # 没买成（详情没切过来等）→ 留在名单里，下一步重新 OCR 定位再试一次；
+                    # 不再像旧版那样一次失配就永久放弃这件。
+                    self.log_warning(f"[商店] 「{o['name']}」没买成（第 {n_tried} 次）→ "
+                                     f"留在名单里，下一步重新定位再试")
+                return ok
         if int(getattr(self, "shop_plan_pages", 0) or 0) >= 3:
             self.log_info("[商店] 名单里剩下的翻了 3 屏都没见到 → 收工")
             todo.clear()
@@ -3990,61 +4644,158 @@ class AutoTask(MyBaseTask):
         self._click_item(hit["item"], f"[商店-{why} 「{o['name']}」{o['price']}元]")
         # 面板是滑出来的，固定 0.9s 常常还没画完（2026-11-29 实跑 10:51：点「白神特制饮料」，
         # 0.9s 后读到的还是上一件「奇妙防守秘籍+」→ 判成点错，白瞎一次）。
-        f2 = None
-        opened = False
-        for i in range(6):
-            self.sleep(0.45 if i else 0.6)
-            f2 = self._frame()
-            if f2 is None:
-                continue
-            if not self._shop_detail_open(f2):
-                continue
-            if self._shop_detail_ok(f2, o["name"]):
-                opened = True
-                break
+        f2, opened = self._shop_wait_detail(o["name"])
         if not opened:
+            # 2026-12-24 实跑：步进阻塞 9s 后放行的那次点击「点了等于没点」，
+            # 卡片没被选中、详情面板还停在上一件。补点一次卡片（左侧卡面没被面板遮住）
+            # 再等一轮；还不行就不买，绝不按旧面板的购买按钮。
+            #
+            # 2026-12-24 16:13 实跑：翻屏后点「白神的笔记」@(570,529)，坐标没错
+            # （截图里鼠标悬停卡片已亮），详情面板却一直停在上一件「器材手册++」，
+            # 同一个位置连点 3 次都没切过来。OCR 框中心落在卡片的名字文字上，可能
+            # 不是卡片热区 —— 补点改点卡片中部（名字下方约 0.06 屏高的图标位置），
+            # 换一个落点再等一轮。
+            it = hit["item"]
+            cx, cy = it.get("cx"), it.get("cy")
+            if cx is not None and cy is not None:
+                h = f2.shape[0] if f2 is not None else 900
+                spot = (cx, min(cy + 0.06 * h, h * 0.97))
+                self.log_warning(f"点开「{o['name']}」后详情没切过来（可能点击没生效）→ "
+                                 f"补点卡片中部 @({int(spot[0])},{int(spot[1])})")
+                self._click_item(it, f"[商店-补点 「{o['name']}」]", spot=spot)
+            else:
+                self.log_warning(f"点开「{o['name']}」后详情没切过来（可能点击没生效）→ 补点一次卡片")
+                self._click_item(it, f"[商店-补点 「{o['name']}」]")
+            f2, opened = self._shop_wait_detail(o["name"])
+        if not opened:
+            # 审计留图：新 UI 详情面板判据一旦失配，靠这张图离线核，不靠日志猜
+            try:
+                import cv2 as _cv2
+                _d = os.path.join(os.path.dirname(os.path.dirname(
+                    os.path.dirname(os.path.abspath(__file__)))), "logs", "shop_audit")
+                os.makedirs(_d, exist_ok=True)
+                _p = os.path.join(_d, time.strftime("%H%M%S") + "_detail_miss.png")
+                _ok, _buf = _cv2.imencode(".png", f2)
+                if _ok:
+                    with open(_p, "wb") as _f:
+                        _f.write(_buf.tobytes())
+            except Exception:
+                pass
             # 不点 X：右上角那颗 X 关的是**整个商店**（2026-11-29 实跑证实），
             # 点错卡片时只要不按购买，退出去重扫反而更贵。
             self.log_warning(f"点开「{o['name']}」没等到匹配的详情面板（面板可能还停在上一件）"
                              f"→ 这件不买")
             return False
+        # 2026-12-24 新方案：商品可能被冻结、无法购买。
+        # 详情面板若出现冻结文案、或没有黄色购买按钮、或点了按钮画面毫无变化，
+        # 一律记入整轮冻结名单并跳过，绝不再试（防死循环）。
+        # 只看右侧详情面板区域（cx > 0.62w）：货架上「已售罄」的旧商品（比如本周已买过的
+        # 白神的笔记）会一直挂在那，整帧扫关键词会把正常商品误判成冻结（2026-12-24 实跑：
+        # 怪味饮料详情面板明明正常、能买，却因货架上「已售罄」三字被判冻结跳过）。
+        frozen_kws = ("冻结", "无法购买", "售罄", "暂不可买", "未解锁")
+        _fw = f2.shape[1] if f2 is not None else 0
+        txt = " ".join(it["t"] for it in self._texts(f2) if it["cx"] > _fw * 0.62)
+        hit_kw = next((k for k in frozen_kws if k in txt), None)
+        if hit_kw:
+            self.log_warning(f"「{o['name']}」详情提示「{hit_kw}」→ 冻结不可买，跳过且不重试")
+            self._shop_mark_frozen(o["name"])
+            return False
         # 点开商品后右侧滑出详情面板，底部是**黄色大按钮**，上面写的是价格数字
         # （不是「购买」两个字），OCR 拿不到关键词，只能按色块定位。
         c = self._yellow_rect_center(f2, (0.55, 0.55, 0.98, 0.95))
         if not c:
-            self.log_warning("没找到右侧的黄色购买按钮 → 这件不买")
+            self.log_warning(f"「{o['name']}」没找到右侧的黄色购买按钮（可能冻结/按钮置灰）"
+                             f"→ 这件不买，也不重试")
+            self._shop_mark_frozen(o["name"])
             return False
         self.log_info(f"点击购买按钮 @({int(c[0])},{int(c[1])})")
         self.click(c[0], c[1])
         self.sleep(0.8)
+        f3 = self._frame()
+        diff = self._frame_diff(f2, f3)
+        if diff < 0.6:
+            self.log_warning(f"「{o['name']}」点了购买按钮但画面无变化（diff={diff:.2f}）"
+                             f"→ 疑似冻结，不计数、不重试")
+            self._shop_mark_frozen(o["name"])
+            return False
         self.shop_bought_trip += 1
         self.shop_bought += 1
         self.shop_bought_cats.add(o["kind"])
+        tried[o["name"]] = 99      # 已买过：不再被「随机刷出」复查重复加进名单
         self.stat["buy"].append((why, o["name"], o["price"]))
+        self.sleep(0.5)      # 买完货架卡片会重排，等它落定再进下一步
         return True
+
+    def _shop_wait_detail(self, name):
+        """点开卡片后等详情面板滑出来并核对标题，返回 (最后一帧, 是否核对通过)。"""
+        last = None
+        for i in range(6):
+            self.sleep(0.45 if i else 0.6)
+            f = self._frame()
+            if f is None:
+                continue
+            last = f
+            if not self._shop_detail_open(f):
+                continue
+            if self._shop_detail_ok(f, name):
+                return f, True
+        return last, False
+
+    def _shop_mark_frozen(self, name):
+        """整轮记住冻结/无法购买的商品，避免各入口反复把它排进计划。"""
+        frozen = getattr(self, "shop_frozen_names", None)
+        if not isinstance(frozen, set):
+            frozen = self.shop_frozen_names = set()
+        frozen.add(name)
+        tried = getattr(self, "shop_tried_names", None)
+        if isinstance(tried, dict):
+            tried[name] = 99
 
     def _shop_detail_ok(self, frame, name):
         """核对商品详情面板的标题，防止点错卡片买错东西。
 
         实拍 195626_shop.png：面板标题在右半区上方（「弹跳秘籍+」），是全页最大的字。
-        OCR 一个字都没读到 → 返回 True：读不到不等于点错，不能因此拦掉正常购买。
-        只要读到候选标题、且没有一个片段能和商品名对上，就判为点错。
+        2026-12-24 实跑踩坑：点「白神的训练手册」后详情面板其实还停在上一件
+        「投射秘籍+」，但 OCR 没读到标题 → 旧逻辑「读不到就放行」直接去点了
+        黄色购买按钮，差点花 100 金币买错东西。
+        现在改成：读不到候选标题 → 返回 False（不放行）。调用方会轮询几秒等面板
+        画出来，实在读不到就不买（宁可漏买，不可买错）。
+        只要读到候选标题、且没有一个片段能和商品名对上，也判为点错。
         """
+        # 2026-12-24 15:19 实跑（第6周周一 商店）：点「白神的笔记」前详情面板还开着
+        # 「神之庇佑+」（100 金币），点击没生效后仍一路走到「点击购买按钮 @(1273,733)」，
+        # 差点花 100 金币买错。旧判据只要标题里任意 2 字片段撞上名字就放行、且不打日志，
+        # 无法复盘到底命中了哪个标题。改成：
+        #   1) 以整串比对为主（标题去掉 +/空格 后 == 商品名，或互为子串，OCR 常见截断）；
+        #   2) 通过/不通过都把候选标题写进日志，事后能查是哪个标题放过的；
+        #   3) 纯数字串（价格「-100」「100」）不参与比对。
         h, w = frame.shape[:2]
-        core = re.sub(r"[+\-＋－\s]", "", name or "")
+        core = self._shop_core(name)
         if len(core) < 2:
             return True
         cands = [it for it in self._texts(frame)
                  if it["cx"] > w * 0.62 and it["cy"] < h * 0.40
                  and len((it["t"] or "").strip()) >= 2]
         if not cands:
-            return True
+            self.log_warning(f"详情面板标题区没读到文字（面板可能还停在上一件）→ 不放行「{name}」")
+            return False
         for it in cands:
-            t = re.sub(r"[+\-＋－\s]", "", it["t"] or "")
-            for i in range(len(t) - 1):
-                if t[i:i + 2] in core:
-                    return True
-        self.log_warning(f"详情面板标题 {[it['t'] for it in cands][:3]} 与「{name}」对不上")
+            t = self._shop_core(it["t"] or "")
+            if len(t) < 2 or t.isdigit():
+                continue
+            ok = (t == core or core in t or (len(t) >= 3 and t in core))
+            if not ok:
+                # 标题被效果数值污染：「弹跳秘籍+」读成「弹跳+40」
+                # 仅当公共前缀 ≥2 字、且前缀后剩下的全是数字时才认。
+                n = 0
+                while n < len(t) and n < len(core) and t[n] == core[n]:
+                    n += 1
+                if n >= 2 and t[n:].isdigit():
+                    ok = True
+            if ok:
+                self.log_info(f"详情标题核对通过：「{name}」↔ 面板「{it['t']}」")
+                return True
+        self.log_warning(f"详情面板标题 {[it['t'] for it in cands][:3]} 与「{name}」对不上 → 不放行")
         return False
 
     def _yellow_rect_center(self, frame, roi=(0.55, 0.55, 0.98, 0.95)):
@@ -4590,6 +5341,59 @@ class AutoTask(MyBaseTask):
                 self.stamina = a
                 self.stamina_max = self._settle_cap(b, self.stamina_max,
                                                     self.STAMINA_CAP)
+        # 2026-12-24 新 UI 兜底：整屏 OCR 会把顶栏 ⚡ 读成 3/B 并把「/」吞成 1
+        #（实测 '3 71130' 被 _parse_ab 误解析成 37/130、'B 821130' 解析失败 → 精力 None）。
+        # 直接裁出数字槽（避开闪电图标）放大 4 倍 OCR，5 张实拍全部读成 '7/130' '82/130' '117/130'。
+        if page not in ("专注恢复", "体力恢复") and frame is not None:
+            vis = self._read_stamina_visual(frame)
+            if vis:
+                a, b = vis
+                self.stamina = a
+                self.stamina_max = self._settle_cap(b, self.stamina_max,
+                                                    self.STAMINA_CAP)
+
+    # 顶栏左侧⚡数字槽（已避开闪电图标：图标 x 0.211~0.229）
+    STAMINA_NUM_ROI = (0.234, 0.020, 0.335, 0.078)
+
+    def _read_stamina_visual(self, frame):
+        """裁剪顶栏精力数字槽放大 OCR，返回 (a, b) 或 None。"""
+        if frame is None:
+            return None
+        try:
+            h, w = frame.shape[:2]
+            x1, y1, x2, y2 = self.STAMINA_NUM_ROI
+            roi = frame[int(y1 * h):int(y2 * h), int(x1 * w):int(x2 * w)]
+            if roi.size == 0:
+                return None
+            big = cv2.resize(roi, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+            res = self._gain_ocr().ocr(big) or []
+            txt = " ".join(str(l[1][0]) for l in
+                           (res[0] if res and isinstance(res[0], list) else res))
+        except Exception:
+            return None
+        s = txt.replace(" ", "")
+        m = re.search(r"(\d{1,3})/(\d{2,3})", s)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+        else:
+            # 斜杠丢了：按已知上限反推（裁掉了图标，前面剩下的就是 a）
+            s2 = re.sub(r"^[^\d]+", "", s)
+            if not re.fullmatch(r"\d{3,7}", s2):
+                return None
+            a = b = None
+            for cap in self.CAPS:
+                cs = str(cap)
+                if not s2.endswith(cs):
+                    continue
+                pre = s2[:-len(cs)]
+                if pre.isdigit() and 1 <= len(pre) <= 3 and 0 <= int(pre) <= cap * 2:
+                    a, b = int(pre), cap
+                    break
+            if a is None:
+                return None
+        if not (0 <= a <= b * 2) or not (110 <= b <= 220):
+            return None
+        return a, b
 
     def _read_gold(self, items, frame):
         """读顶栏金币（零用钱）—— 固定位置，只认 GOLD_ROI 里的纯数字。
@@ -4672,6 +5476,38 @@ class AutoTask(MyBaseTask):
             m = re.search(r"^(\d+)\s*%$", it["t"].replace(" ", ""))
             if m:
                 return int(m.group(1))
+        return None
+
+    def _read_pct_visual(self, frame, items=None):
+        """失败率气泡局部放大补读（2026-12-24 新方案）。
+
+        全帧 OCR 偶尔把「失败率 7%」拆成「失败率」「%」并整个丢掉中间数字
+        （实测第1周星期五 7% 帧），导致训练项页读数失败停机。
+        优先按全帧读到的「失败率」位置动态取 ROI，读不到标签时退回固定区域。
+        """
+        if frame is None:
+            return None
+        h, w = frame.shape[:2]
+        cx, cy = 0.765 * w, 0.15 * h
+        if items:
+            hit = next((it for it in items if "失败率" in str(it.get("t") or "")), None)
+            if hit:
+                cx, cy = float(hit["cx"]), float(hit["cy"])
+        x0, x1 = max(0, int(cx - 0.065 * w)), min(w, int(cx + 0.065 * w))
+        y0, y1 = max(0, int(cy - 0.045 * h)), min(h, int(cy + 0.045 * h))
+        roi = frame[y0:y1, x0:x1]
+        roi = cv2.resize(roi, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+        ocr = self._gain_ocr()
+        res = ocr.ocr(roi) or []
+        txt = " ".join(line[1][0] for line in
+                       (res[0] if res and isinstance(res[0], list) else res))
+        m = re.search(r"失败率\s*(\d+)", txt.replace(" ", ""))
+        if m:
+            return int(m.group(1))
+        # 数字被单独切出来（'7' '失败率' '%'）时，取独立 1~2 位数字
+        nums = re.findall(r"(?<!\d)(\d{1,2})(?!\d)", txt)
+        if nums:
+            return int(nums[0])
         return None
 
     SKILLS = ["投射", "弹跳", "防守", "体能", "运控", "意识"]
@@ -4962,6 +5798,535 @@ class AutoTask(MyBaseTask):
             return best
         except Exception:
             return None
+
+    # ===== 2026-12-24 新方案「极寒营地」训练项识别与打分 =====
+    # 底部 6 项属性槽位（相对坐标）：name, 行 x0, x1, 行 cy
+    # x1 放宽到 0.40/0.70：旧版 -11 的第二个「1」会伸出蓝色六边形右沿，
+    # 0.35/0.65 会把末位裁掉，导致 -11 被误读成 -1（2026-12-24 审计发现）。
+    GAIN_ROWS = [
+        ("投射", 0.20, 0.40, 0.795), ("体能", 0.50, 0.70, 0.795),
+        ("弹跳", 0.20, 0.40, 0.868), ("防守", 0.50, 0.70, 0.868),
+        ("运控", 0.20, 0.40, 0.939), ("意识", 0.50, 0.70, 0.939),
+    ]
+    # 2026-12-24：ROI 左缘从 0.13 扩到 0.05，覆盖温度计三行营地卡片
+    # （「球场 Lv.4 / 餐车 Lv.1 / 营舍 Lv.3」）；旧 ROI 只框住右侧增量数字，
+    # 读不到建筑名与等级，没法做「最低级建筑补偿」。
+    THERMO_ROI = (0.05, 0.25, 0.30, 0.65)
+    BLD_NAMES = ("球场", "餐车", "营舍")
+
+    def _gain_ocr(self):
+        """颜色掩膜小数字专用的 OCR 实例（懒加载，避免每帧初始化）。"""
+        if getattr(self, "_gain_ocr_inst", None) is None:
+            from onnxocr.onnx_paddleocr import ONNXPaddleOcr
+            self._gain_ocr_inst = ONNXPaddleOcr(use_angle_cls=False, use_openvino=True)
+        return self._gain_ocr_inst
+
+    def _person_badge_targets(self, frame, rows):
+        """右侧训练项右上角「小人头圆标」检测，返回 [(row, (cx,cy)), ...]。
+
+        圆标三色对应左侧温度计三行营地：紫=营舍 / 橙=餐车 / 绿=球场。
+        2026-12-24 实拍 134119 帧（第6周周3 训练项页）：圆标是「彩色圆底 + 白色小人头」，
+        底色与训练项按钮的橙黄渐变/紫色高光同色，用颜色掩膜找圆会与按钮轮廓粘成一大块
+        （旧实现在这帧直接 0 检出 → 坏帧停机）。改以**白色小人头**为种子：
+          1) 白色掩膜（S<=70,V>=195）取连通域；
+          2) 尺寸 13~30 x 19~36 px（1600 尺度）、宽高比 0.5~0.95、面积 150~560 ——
+             实拍 5 个圆标白脸全部 20x27/21x28、面积 360~395；
+          3) 白脸外 11~18px 环带必须有高饱和彩色底（占比 >= 0.65）；
+             实拍 5 个圆标 0.79~0.83，页面其他白色小块 <= 0.61；
+          4) 按行归属：|badge_cy - row_cy| <= 0.06h，每行取环分最高。
+        「决定」按钮挡住的当前项圆标由 head_badge_skills 补齐（调用方处理）。
+        """
+        h, w = frame.shape[:2]
+        sx, sy = w / 1600.0, h / 900.0
+        if not rows:
+            return []
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        white = ((S <= 70) & (V >= 195)).astype(np.uint8)
+        white = cv2.morphologyEx(white, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+        xa = int(0.72 * w)
+        white[:, :xa] = 0
+        n, _lab, st, _cent = cv2.connectedComponentsWithStats(white, 8)
+        cands = []
+        for ci in range(1, n):
+            bx, by, bw, bh, area = [int(v) for v in st[ci]]
+            if not (int(13 * sx) <= bw <= int(30 * sx)
+                    and int(19 * sy) <= bh <= int(36 * sy)):
+                continue
+            if not (0.50 <= bw / float(max(bh, 1)) <= 0.95):
+                continue
+            if not (int(150 * sx * sy) <= area <= int(560 * sx * sy)):
+                continue
+            ccx, ccy = bx + bw / 2.0, by + bh / 2.0
+            y0, y1 = max(0, int(ccy - 34 * sy)), min(h, int(ccy + 34 * sy) + 1)
+            x0, x1 = max(0, int(ccx - 34 * sx)), min(w, int(ccx + 34 * sx) + 1)
+            if y1 <= y0 or x1 <= x0:
+                continue
+            yy, xx = np.mgrid[y0:y1, x0:x1]
+            d = np.sqrt(((xx - ccx) / max(sx, 1e-6)) ** 2
+                        + ((yy - ccy) / max(sy, 1e-6)) ** 2)
+            ring = (d >= 11) & (d <= 18)
+            if not ring.any():
+                continue
+            colored = ((S[y0:y1, x0:x1] >= 90) & (V[y0:y1, x0:x1] >= 120))[ring]
+            frac = float(colored.mean()) if colored.size else 0.0
+            if frac < 0.65:
+                continue
+            cands.append((ccx, ccy, frac))
+        if not cands:
+            return []
+        out = []
+        for r in rows:
+            cy = float(r["cy"])
+            best = None
+            for ccx, ccy, frac in cands:
+                if abs(ccy - cy) > 0.06 * h:
+                    continue
+                if best is None or frac > best[0]:
+                    best = (frac, (ccx, ccy))
+            if best is not None:
+                out.append((r, best[1]))
+        return out
+
+    def _ocr_mask_digits(self, mask, scale=6):
+        """把颜色掩膜转成白底黑字放大图，OCR 出数字文本。"""
+        if not np.any(mask):
+            return ""
+        out = np.full((*mask.shape, 3), 255, np.uint8)
+        out[mask > 0] = (0, 0, 0)
+        out = cv2.resize(out, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        out = cv2.copyMakeBorder(out, 20, 20, 20, 20, cv2.BORDER_CONSTANT,
+                                 value=(255, 255, 255))
+        res = self._gain_ocr().ocr(out) or []
+        return " ".join(line[1][0] for line in
+                        (res[0] if res and isinstance(res[0], list) else res))
+
+    def _read_gain_details(self, frame):
+        """读当前展开训练项的预计属性增量（底部）与营地增量（温度计）。
+
+        底部每项旁可能有 +N/-N（一加一减）或 +N/+M（两个加号），全部代数相加。
+        温度计三行营地旁的增量同样代数相加，外层再乘 thermo_weight。
+        识别方法：蓝色六边形=减号块，橙红数字=加号块；蓝框区域从橙红掩膜中剔除，
+        分别二值化放大后 OCR，规避「+10 -5」粘连成「+105」这类 OCR 误读。
+        6 张真实帧人工核对：底部 12/12、温度计 6/6 准确（含 -11 特例）。
+        """
+        h, w = frame.shape[:2]
+        sx, sy = w / 1600.0, h / 900.0
+        ocr = self._gain_ocr()
+        bottom = 0.0
+        parts = []
+        for name, x0f, x1f, cyf in self.GAIN_ROWS:
+            x0, x1 = int(x0f * w), int(x1f * w)
+            y0, y1 = int((cyf - 0.035) * h), int((cyf + 0.035) * h)
+            crop = frame[y0:y1, x0:x1]
+            hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+            H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+            bm = ((H >= 92) & (H <= 125) & (S >= 120) & (V >= 150)).astype(np.uint8) * 255
+            bm = cv2.morphologyEx(bm, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+            cnts, _ = cv2.findContours(bm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            hexs = []
+            lo, hi = int(22 * sx), int(65 * sx)
+            for c in cnts:
+                bx, by, bw, bh = cv2.boundingRect(c)
+                if lo <= bw <= hi and lo * sy <= bh <= hi * sy:
+                    # 同一行同一减号偶尔被轮廓-split/动画残影检出两次，按中心去重
+                    if any(abs(bx - ox) < int(20 * sx) and abs(by - oy) < int(20 * sy)
+                           for ox, oy, _, _ in hexs):
+                        continue
+                    hexs.append((bx, by, bw, bh))
+            red = ((((H >= 160) | (H <= 28)) & (S >= 100) & (V >= 130)).astype(np.uint8) * 255)
+            rm = red.copy()
+            for bx, by, bw, bh in hexs:
+                rm[max(by - 4, 0):by + bh + 4, max(bx - 10, 0):bx + bw + 36] = 0
+            pl = re.findall(r"\d+", self._ocr_mask_digits(rm))
+            if pl:
+                val = int(pl[-1])
+                bottom += val
+                parts.append(f"{name}+{val}")
+            for bx, by, bw, bh in hexs:
+                xa, xb = max(bx - 12, 0), min(bx + bw + 36, crop.shape[1])
+                ya, yb = max(by - 4, 0), min(by + bh + 4, crop.shape[0])
+                mm = red[ya:yb, xa:xb]
+                txt = self._ocr_mask_digits(mm)
+                nums = re.findall(r"\d+", txt)
+                if not nums:
+                    continue
+                val = int(nums[-1])
+                # 数字个数按红色数字连通域（排除高度<20px 的减号）数：
+                # 「-11」两个 1 在 1x 下 OCR 常只认出 1 个，但连通域是 2 个；
+                # 「-1」只有 1 个连通域，不能按旧宽度 heuristics 强行判 11。
+                cs, _ = cv2.findContours(mm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                ndig = sum(1 for c in cs
+                           if cv2.boundingRect(c)[3] >= int(20 * sy)
+                           and cv2.boundingRect(c)[2] >= int(8 * sx))
+                if ndig == 2 and len(nums) == 1:
+                    val = int(nums[0] * 10 + nums[0]) if nums[0] == "1" else val
+                bottom -= val
+                parts.append(f"{name}-{val}")
+            # 绿色胶囊 = 第二个加号（+1 等）：2026-12-24 新方案实测
+            # 「投射 502 +18 +1」「运控 423 +10 +1」两个加号都要算进总和。
+            # 绿胶囊 H≈80 S≈238，与橙红数字、蓝六边形色相都分开，不会误伤历史帧。
+            gm = cv2.morphologyEx(
+                ((H >= 65) & (H <= 95) & (S >= 150) & (V >= 140)).astype(np.uint8) * 255,
+                cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+            gcnts, _ = cv2.findContours(gm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for c in gcnts:
+                bx, by, bw, bh = cv2.boundingRect(c)
+                if (int(50 * sx) <= bw <= int(100 * sx)
+                        and int(30 * sy) <= bh <= int(70 * sy)
+                        and cv2.contourArea(c) / (bw * bh) >= 0.5):
+                    gp = crop[max(by - 3, 0):by + bh + 3, max(bx - 3, 0):bx + bw + 3]
+                    gp = cv2.resize(gp, None, fx=5, fy=5, interpolation=cv2.INTER_CUBIC)
+                    gres = ocr.ocr(gp) or []
+                    gtxt = " ".join(l[1][0] for l in
+                                    (gres[0] if gres and isinstance(gres[0], list) else gres))
+                    m = re.search(r"\+?\s*(\d+)", gtxt)
+                    if m:
+                        val = int(m.group(1))
+                        bottom += val
+                        parts.append(f"{name}+{val}")
+        # 温度计整块放大 OCR（球场 Lv.4 / 餐车 Lv.1 / 营舍 Lv.3 三行营地卡片）。
+        # 2026-12-24：同时解析「每行建筑等级 + 每行增量」供建筑等级补偿使用：
+        #   温度计三行从上到下 = 球场 / 餐车 / 营舍；增量数字与进度数字同行
+        #   （如「8/25+14」），按 OCR 框中心 y 归到最近的建筑行。
+        #   温度标签（-31℃ / -31C）要排除，否则会被当成某个营地的减益。
+        tx0, ty0, tx1, ty1 = self.THERMO_ROI
+        tp = frame[int(ty0 * h):int(ty1 * h), int(tx0 * w):int(tx1 * w)]
+        tp = cv2.resize(tp, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+        res = ocr.ocr(tp) or []
+        tlines = res[0] if res and isinstance(res[0], list) else res
+        tinfo = []
+        for line in tlines:
+            try:
+                box, (t, sc) = line[0], line[1]
+            except Exception:
+                continue
+            t = str(t or "").strip()
+            if not t:
+                continue
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            tinfo.append((t,
+                          tx0 * w + (min(xs) + max(xs)) / 2.0 / 3.0,
+                          ty0 * h + (min(ys) + max(ys)) / 2.0 / 3.0))
+        row_y, levels = {}, {}
+        for t, cx, cy in tinfo:
+            for n in self.BLD_NAMES:
+                if n in t:
+                    row_y.setdefault(n, cy)
+                    m = re.search(r"[Ll][Vv]\.?\s*(\d+)", t)
+                    if m:
+                        levels[n] = int(m.group(1))
+        # OCR 有时把「球场 Lv.4」拆成「球场」+「Lv.4」两个框 → 按 y 就近配对
+        for t, cx, cy in tinfo:
+            m = re.fullmatch(r"[Ll][Vv]\.?\s*(\d+)", t)
+            if not m or not row_y:
+                continue
+            n = min(row_y, key=lambda k: abs(cy - row_y[k]))
+            if n not in levels and abs(cy - row_y[n]) < 0.035 * h:
+                levels[n] = int(m.group(1))
+        by_bld = {n: 0 for n in self.BLD_NAMES}
+        for t, cx, cy in tinfo:
+            if re.search(r"℃|°|[A-Za-z]$", t):
+                continue          # 温度标签 / LV 框，不是增量
+            nums = re.findall(r"([+-])\s*(\d+)", t)
+            if not nums or not row_y:
+                continue
+            n = min(row_y, key=lambda k: abs(cy - row_y[k]))
+            if abs(cy - row_y[n]) > 0.08 * h:
+                continue
+            for sign, num in nums:
+                by_bld[n] += int(num) * (1 if sign == "+" else -1)
+        thermo = float(sum(by_bld.values()))
+        if thermo:
+            parts.append(f"温度计{thermo:+.0f}")
+            per = " ".join(f"{k}{v:+d}" for k, v in by_bld.items() if v)
+            if per:
+                parts.append(f"营地[{per}]")
+        detail = {"by_bld": by_bld, "levels": levels}
+        return bottom, thermo, parts, detail
+
+    def _score_gain(self, gain, thermo, pct, cfg, skill=None,
+                    by_bld=None, levels=None):
+        """新方案打分：底部增量和 + 温度计增量和 × thermo_weight，按失败率折扣、
+        最后乘 skill_weight（接口保留，默认空配置=×1）。
+
+        2026-12-24 新增建筑等级补偿：温度计三行营地（球场/餐车/营舍）等级差
+        `gap = 最高级 - 最低级`。某训练项能给最低级营地正向增量时，加
+        `gap × building_comp.unit` 分 —— 只靠加权倾斜到最低级建筑，
+        2026-12-25 玩家要求去掉「差 4 级强制选」规则，不再强制覆盖排名。
+        不传 by_bld/levels 时行为与旧版完全一致。
+        """
+        tw = float(cfg.get("thermo_weight", 3.0))
+        base = float(gain or 0.0) + float(thermo or 0.0) * tw
+        if pct:
+            keep = max(0.0, 1.0 - float(pct) / 100.0 * float(cfg.get("fail_weight", 1.0)))
+            base *= keep
+        if skill:
+            sw = cfg.get("skill_weight") or {}
+            mult = float(sw.get(skill, 1.0))
+            if mult != 1.0:
+                base *= mult
+        bc = cfg.get("building_comp") or {}
+        if bc.get("enabled", True) and by_bld and levels:
+            try:
+                lv = {str(k): int(v) for k, v in levels.items() if v is not None}
+                # 三行营地等级必须读全，缺一行时「最高-最低」不可信 → 不补偿
+                if len(lv) >= len(self.BLD_NAMES):
+                    vmin, vmax = min(lv.values()), max(lv.values())
+                    gap = vmax - vmin
+                    if gap > 0:
+                        low = [k for k, v in lv.items() if v == vmin]
+                        inc_low = sum(max(0.0, float(by_bld.get(k, 0) or 0)) for k in low)
+                        if inc_low > 0:
+                            base += gap * float(bc.get("unit", 3.0))
+            except Exception:
+                pass
+        return base
+
+    def _lowest_building_inc(self, rec, cfg):
+        """返回 (gap, 最低级建筑列表, 该项给最低级建筑的正增量)；读不全返回 None。"""
+        lv_raw = rec.get("levels") or {}
+        try:
+            lv = {str(k): int(v) for k, v in lv_raw.items() if v is not None}
+        except Exception:
+            return None
+        if len(lv) < len(self.BLD_NAMES):
+            return None
+        vmin, vmax = min(lv.values()), max(lv.values())
+        gap = vmax - vmin
+        low = [k for k, v in lv.items() if v == vmin]
+        by = rec.get("by_bld") or {}
+        inc = sum(max(0.0, float(by.get(k, 0) or 0)) for k in low)
+        return gap, low, inc, vmin
+
+    def _building_comp_text(self, rec, cfg):
+        """日志用：建筑补偿说明（无补偿返回空串）。"""
+        info = self._lowest_building_inc(rec, cfg)
+        if not info:
+            return ""
+        gap, low, inc, vmin = info
+        if gap <= 0 or inc <= 0:
+            return ""
+        unit = float((cfg.get("building_comp") or {}).get("unit", 3.0))
+        return f"营地补偿+{gap * unit:g}({'/'.join(low)}Lv.{vmin})"
+
+    def _audit_gain_frame(self, frame, skill, tag):
+        """把每次用于打分的训练项帧裁剪存档，方便中途/事后核对数值识别。"""
+        try:
+            if (self._tuning().get("gain_audit") or {}).get("enabled", True) is False:
+                return
+            d = os.path.join("logs", "gain_audit")
+            os.makedirs(d, exist_ok=True)
+            h, w = frame.shape[:2]
+            stamp = time.strftime("%H%M%S")
+            # Windows 下 cv2.imwrite 对中文文件名会静默失败，统一 imencode + Python 写文件
+            safe_skill = "".join(ch if ch.isascii() and (ch.isalnum() or ch == "_") else "_"
+                                 for ch in str(skill))
+            base = f"{stamp}_{safe_skill}_{tag}"
+            for suffix, crop in (
+                ("_bottom.png", cv2.resize(frame[int(0.74 * h):int(0.98 * h), int(0.04 * w):int(0.70 * w)],
+                                           None, fx=2, fy=2)),
+                ("_thermo.png", cv2.resize(frame[int(0.24 * h):int(0.68 * h), 0:int(0.30 * w)],
+                                           None, fx=3, fy=3)),
+            ):
+                ok, buf = cv2.imencode(".png", crop)
+                if ok:
+                    with open(os.path.join(d, base + suffix), "wb") as fp:
+                        fp.write(buf.tobytes())
+        except Exception:
+            pass
+
+    def _measure_gain(self, row, how, idx=0):
+        """采一个训练项候选的预计增量（点击切换或默认展开帧）。"""
+        if how == "click":
+            self._click_item(row, "[展开训练项详情]")
+            self.sleep(0.45)
+        else:
+            self.sleep(0.1)
+        samples = []
+        for k in range(2):
+            f = self._frame()
+            if f is None:
+                break
+            items = self._texts(f)
+            if self._classify(items, f) != "训练项页":
+                self.log_warning(f"「{row['t']}」读数途中页面已切走 → 放弃本次比较")
+                return None
+            pct = self._read_pct(items)
+            if pct is None:
+                pct = self._read_pct_visual(f, items)
+            gain, thermo, parts, tdet = self._read_gain_details(f)
+            samples.append((pct, gain, thermo, parts, f, tdet))
+            if k == 0:
+                self.sleep(0.25)
+        if not samples:
+            self.stat["sample_fail"] += 1
+            return None
+        # 取更稳定的后一帧；若后帧失败率没读到则用前帧
+        pct, gain, thermo, parts, f, tdet = samples[-1]
+        if pct is None and len(samples) > 1:
+            pct = samples[0][0]
+        valid = pct is not None
+        self._audit_gain_frame(f, row["t"], how)
+        return {"row": row, "pct": pct, "gain": gain, "thermo": thermo,
+                "parts": parts, "valid": valid, "frame": f, "how": how,
+                "by_bld": dict((tdet or {}).get("by_bld") or {}),
+                "levels": dict((tdet or {}).get("levels") or {})}
+
+    def _do_training_core_v2(self, items, frame):
+        """2026-12-24 新方案训练项页：只评估带小人头圆标的项，
+        按底部属性增量 + 温度计增量×3 的代数和打分，失败率折扣后选最优。
+        """
+        h, w = frame.shape[:2]
+        rows = self._skill_rows(items, w)
+        if not rows:
+            if self._read_fail_stop_now(
+                    "训练项页", "训练项页没找到任何训练项条目（认页失败/残帧）", frame=frame,
+                    hint="页面上连六项训练项都没读全，不敢替玩家选。"
+            ):
+                return True
+            return self._decide(items, frame)
+        if self.item_checked:
+            return self._decide(items, frame)
+        self.item_checked = True
+
+        cfg = self._tuning().get("core_score", {}) or {}
+        tw = float(cfg.get("thermo_weight", 3.0))
+        badge_skills = set(cfg.get("head_badge_skills") or [])
+        audit_week, audit_day = self._read_week(items)
+
+        def _scan(fr, its):
+            rws = self._skill_rows(its, fr.shape[1])
+            return rws, self._person_badge_targets(fr, rws)
+
+        rw, targets = _scan(frame, items)
+        for attempt in range(1, 4):
+            if targets:
+                break
+            self.log_warning(f"小人头圆标不可用（训练项 {len(rw)} / 圆标 {len(targets)}）"
+                             f"→ 疑似坏帧，重取第 {attempt} 次")
+            self.sleep(0.5)
+            f2 = self._frame()
+            if f2 is None:
+                continue
+            items = self._texts(f2)
+            frame, rw, targets = f2, *_scan(f2, items)
+        if not targets:
+            self.log_warning("连续 3 次仍拿不到小人头圆标 → 按坏帧停机，不蒙着选")
+            self._read_fail_stop_now("训练项页", "没识别到任何小人头圆标", frame=frame)
+            return True
+
+        # 当前展开项：失败率气泡总在对应行上方约 0.075h（6 帧实测稳定）
+        cur_expand = None
+        for it in items:
+            if "失败率" in it["t"]:
+                ty = it["cy"] + 0.075 * h
+                cur_expand = min(rw, key=lambda r: abs(r["cy"] - ty))["t"]
+                break
+        # 同一个训练项可能被多条扫描线各计一次（日志里出现过 ['投射','投射',...] 7 项），
+        # 按名字去重，免得同一条目重复点开/重复计分（2026-12-25 实跑第 530 步）。
+        cand, _seen_cand = [], set()
+        for r, _ in targets:
+            if r["t"] in _seen_cand:
+                continue
+            _seen_cand.add(r["t"])
+            cand.append(r)
+        # 当前展开项的圆标被「决定」按钮挡住时，按配置的带圆标训练项补齐
+        if cur_expand and cur_expand not in _seen_cand and cur_expand in badge_skills:
+            row = next((r for r in rw if r["t"] == cur_expand), None)
+            if row is not None:
+                cand.insert(0, row)
+                self.log_info(f"当前展开「{cur_expand}」的圆标被「决定」按钮遮挡 → 按配置补齐为候选")
+        self.log_info(f"圆标扫描：训练项 {len(rw)} 项，带小人头候选 "
+                      f"{len(cand)} 项 {[r['t'] for r in cand]}，当前展开「{cur_expand}」")
+
+        # 当前展开项最先采且不点击（点击会把默认态变成确认开训）
+        ordered = []
+        if cur_expand and any(r["t"] == cur_expand for r in cand):
+            ordered.append((next(r for r in cand if r["t"] == cur_expand), "default"))
+        ordered += [(r, "click") for r in cand
+                    if not (cur_expand and r["t"] == cur_expand)]
+
+        scored = []
+        for idx, (r, how) in enumerate(ordered):
+            rec = self._measure_gain(r, how, idx=idx)
+            if rec is None:
+                return True
+            if not rec["valid"]:
+                self.stat["sample_fail"] += 1
+                self._read_fail_stop_now(r["t"], "没读到失败率/预计增量", frame=rec["frame"])
+                return True
+            rec["score"] = self._score_gain(rec["gain"], rec["thermo"], rec["pct"],
+                                            cfg, skill=r["t"],
+                                            by_bld=rec.get("by_bld"), levels=rec.get("levels"))
+            scored.append(rec)
+            # 点开谁，画面就展开谁；「决定」永远练当前展开项，必须逐项更新，
+            # 否则最终会选中最后点开的那一项而不是排名第一（旧版踩过这个坑）。
+            cur_expand = r["t"]
+            comp_txt = self._building_comp_text(rec, cfg)
+            self.log_info(f"「{r['t']}」失败率={rec['pct']}% 增量={' '.join(rec['parts']) or '无'}"
+                          f" → 底部{rec['gain']:+.0f} + 温度计{rec['thermo']:+.0f}×{tw:g}"
+                          + (f" + {comp_txt}" if comp_txt else "")
+                          + f" → 得分 {rec['score']:.2f}")
+
+        scored = self._apply_fail_limit(scored, cfg)
+        self._apply_consciousness_boost(scored, cfg)
+        scored.sort(key=lambda d: (-d["score"], d["pct"] if d["pct"] is not None else 999))
+        self.log_info("训练项排名：" + " | ".join(
+            f"{d['row']['t']} {d['score']:.2f}分(底部{d['gain']:+.0f} "
+            f"温度计{d['thermo']:+.0f}×{tw:g}) 失败率{d['pct']}%"
+            for d in scored))
+        lv0 = scored[0].get("levels") if scored else {}
+        if lv0:
+            self.log_info(f"建筑等级：{' '.join(f'{k}Lv.{v}' for k, v in lv0.items())}")
+
+        forced = self._force_skill_when_risky(scored, cfg)
+        best = forced or scored[0]
+        _sk = best["row"]["t"]
+        if forced and scored[0] is not forced:
+            self.log_info(f"按规则覆盖排名：改练「{_sk}」（原第一「{scored[0]['row']['t']}」）")
+        if best.get("pct"):
+            self.stat["gamble"].append((_sk, best["pct"]))
+            self.log_warning(f"赌一把：「{_sk}」失败率 {best['pct']}%,"
+                             f"期望得分仍排第一（{best['score']:.2f}）")
+        self.stat["train"][_sk] = self.stat["train"].get(_sk, 0) + 1
+
+        rank_txt = " | ".join(
+            f"{d['row']['t']} {d['score']:.2f}分(底部{d['gain']:+.0f} "
+            f"温度计{d['thermo']:+.0f}×{tw:g}) 失败率{d['pct']}%"
+            for d in scored)
+        detail_lines = [
+            f"  {d['row']['t']}: 增量={' '.join(d['parts']) or '无'} 底部={d['gain']:+.0f} "
+            f"温度计={d['thermo']:+.0f} 失败率={d['pct']}% → 得分={d['score']:.2f}"
+            + (f" {self._building_comp_text(d, cfg)}" if self._building_comp_text(d, cfg) else "")
+            for d in scored]
+        lv_line = " ".join(f"{k}Lv.{v}" for k, v in (scored[0].get("levels") or {}).items()) \
+            if scored else ""
+        decide_txt = (
+            f"第{audit_week}周 星期{audit_day}  判定时刻 {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"精力 {self.stamina}/{self.stamina_max}  金币 {getattr(self, 'gold', None)}\n\n"
+            f"【每项原始读数与得分】\n" + "\n".join(detail_lines) + "\n\n"
+            f"【建筑等级】{lv_line or '未读到'}\n\n"
+            f"【训练项排名】\n{rank_txt}\n\n"
+            f"【当前展开】{cur_expand or '未识别'}\n"
+            f"【最终选择】{_sk}  得分 {best['score']:.2f}  失败率 {best.get('pct')}%\n"
+        )
+        self._audit_save(audit_week, audit_day, "DECIDE", None, decide_txt)
+        self._runlog_train(_sk, best["score"], best["pct"], 0, [])
+
+        if _sk == cur_expand:
+            self.log_info(f"当前展开的就是「{_sk}」→ 直接点「决定」")
+        else:
+            self.log_info(f"当前展开的是「{cur_expand}」，最优是「{_sk}」→ 先切到「{_sk}」再决定")
+            self._click_item(best["row"], f"[最优训练项 {_sk} 得分{best['score']:.1f}]")
+            cur_expand = _sk
+            self.sleep(0.6)
+        f3 = self._frame()
+        if f3 is None:
+            return True
+        self.log_info(f"[决定前] 目标「{_sk}」｜当前画面文字：{[i['t'] for i in self._texts(f3)][:14]}")
+        return self._decide(self._texts(f3), f3)
 
     def _do_training_core(self, items, frame):
         """训练项页：点开带角标（=有人站台）的训练项 → 读队友 / 器材 / 失败率 → 打分 → 决定。
@@ -5505,7 +6870,6 @@ class AutoTask(MyBaseTask):
     # 只在「画面里一个训练项条目都没有（hits==0）」时才敢用，避免把
     # 训练项页上真有「跳过」的浮层（比如合宿）误判。
     ITEM_LEFT_HINTS = (
-        ("经理增益", ("请选择一种加强训练",)),
         ("结算遮罩", ("点击屏幕继续", "点击继续")),
         ("剧情事件", ("剧本事件", "跳过剧情", "跳过")),
     )
@@ -6096,8 +7460,21 @@ class AutoTask(MyBaseTask):
         for it in items:
             if it["cy"] / h < 0.60 or len(it["t"]) < 2 or len(it["t"]) > 26:
                 continue
+            # 2026-12-25 实跑（第4周周日 每日页）：右下角「出行」黄按钮 + 旁边「打折!」黄标
+            # 各自被当成一张事件卡 → 每日页被改判成「剧情事件」→ 点「打折!」文字，白费一步。
+            # 行动按钮文字、促销角标不是事件卡。
+            tt = (it["t"] or "").strip()
+            if tt in self.ACTION_BTNS or any(k in tt for k in
+                                             ("打折", "商店", "新品", "上市", "出行", "比赛")):
+                continue
             if self._yellow_ratio(frame, it["b"], pad=18) > 0.30:
                 cands.append(it)
+        if len(cands) < 2:
+            return []
+        # 事件卡在同一排（标题基线基本齐平）；不在同一排的散点不算（防按钮+角标拼成一组）
+        ys = sorted(c["cy"] for c in cands)
+        med_y = ys[len(ys) // 2]
+        cands = [c for c in cands if abs(c["cy"] - med_y) <= 0.05 * h]
         if len(cands) < 2:
             return []
         cands.sort(key=lambda x: x["cx"])
@@ -6710,6 +8087,8 @@ class AutoTask(MyBaseTask):
         # 现在每日页在「精力 < 阈值」时进店看一眼，按天记账，一天最多进一次。
         self.shop_day = None
         self.shop_week = None          # 上次看货是第几周（只用来给「找不到商店按钮」的日志去重）
+        # 点了「商店」但还没确认真的进了店：(day, 已点次数)。进店前不写 shop_day（2026-12-24 修）
+        self.shop_enter_pending = None
         self.unknown_count = 0
         self.dialog_pokes = 0          # 过场/剧情帧点一下屏幕的次数（只记数，不刷 WARNING）
         self.minigame_tries = 0
@@ -6733,6 +8112,7 @@ class AutoTask(MyBaseTask):
         # 本次进店每个商品名试过几次。点开详情面板对不上名字时记为失败，试满 2 次就跳过 ——
         # 防止「白神的馈赠」这种 OCR 定位歪了的情况反复点同一张卡（2026-11-28 实测连点 4 次）。
         self.shop_tried_names = {}
+        self.shop_frozen_names = set()   # 整轮冻结/不可购买商品（防死循环）
         self.shop_drag_off = False   # 新的一次进店：重新允许拖拽翻货架
         # 进店只扫一次货架、排一张购买名单（2026-11-29 玩家：别每买一件就重扫）。
         self.shop_scan_done = False
@@ -6794,6 +8174,10 @@ class AutoTask(MyBaseTask):
         self._start_watchdog()
         try:
             return self._run_loop(max_steps, wait, max_rounds)
+        except StepStopRequested:
+            self._runlog_status = "步进停止"
+            self.log_info("步进模式：操作者选择停止 → 本轮中止，保留断点状态（不清进度）")
+            return True
         except Exception as e:
             # 异常停机也必须留痕 + 通知：以前只有日志里一行 traceback，
             # 人不在屏幕前根本不知道脚本什么时候、为什么停了。
@@ -7279,7 +8663,9 @@ class AutoTask(MyBaseTask):
             # 加进来。真·行程结果页（涨幅飘字 + 剧情立绘）底部没有成排黄卡片，
             # _event_cards 返回空，不会误纠正。这里是视觉兜底，与 7.6b 的文字
             # 判定互为双保险：任一帧 OCR 读残或黄色比例抖动都能被另一条接住。
-            if page in self.EVENT_CORRECT_PAGES and self._event_cards(frame, items):
+            if (page in self.EVENT_CORRECT_PAGES and self._event_cards(frame, items)
+                    and not self._action_btn(items, frame)):
+                # 右下角有行动按钮（训练/休息/出行/比赛/迎战）= 真每日页，不按事件改判
                 self.log_info(f"判定 {page} 但底部有成排黄卡片 → 按事件页处理")
                 page = "剧情事件"
             if page != "未知":
@@ -7322,6 +8708,8 @@ class AutoTask(MyBaseTask):
                 self._stuck_rounds = 0      # 2026-12-19：换页也重置累计卡死轮数
             week, day = self._read_week(items)
             where = f"第{week}周 星期{day}" if week else ""
+            # 步进调试：把本步上下文挂出来，click() 里的步进闸门用它展示「页面 + 可选项」
+            self._step_ctx = {"step": step, "page": page, "items": items, "frame": frame}
             self.log_info(f"--- 第 {step} 步 | 页面：{page} {where} | 精力 {self.stamina}/{self.stamina_max} "
                           f"| 局外专注 {self.out_focus}/{self.out_focus_max} | 文字 {len(items)} 段")
 
@@ -7424,7 +8812,15 @@ class AutoTask(MyBaseTask):
             elif page == "结算":
                 self._do_next("结算")(items, frame)
             elif page == "目标达成":
-                self._do_next("目标达成")(items, frame)
+                # 2026-12-24 大更新：「当前目标 / 目标达成奖励」是带右上角 X 的弹窗，
+                # 点屏幕中间完全没反应（曾原地空转 160+ 步）。有「当前目标」标题时点 X 关闭。
+                joined = " ".join(i["t"] for i in items)
+                if "当前目标" in joined or "目标达成奖励" in joined:
+                    self.log_info("当前目标弹窗 → 点右上角 X 关闭")
+                    self._click_close_x(frame)
+                    self.sleep(0.5)
+                else:
+                    self._do_next("目标达成")(items, frame)
             elif page == "行为卡":
                 self._do_action_card(items, frame)
             elif page == "训练评分":
@@ -7462,8 +8858,6 @@ class AutoTask(MyBaseTask):
                 self._do_egg_select(items, frame)
             elif page == "扭蛋机":
                 self._do_egg_machine(items, frame)
-            elif page == "经理增益":
-                self._do_enhance(items, frame)
             elif page == "出行":
                 self._do_trip(items, frame)
             elif page == "公园子页":
@@ -7477,12 +8871,22 @@ class AutoTask(MyBaseTask):
             elif page == "商店":
                 self._do_shop(items, frame)
             elif page == "训练项页":
-                self._do_training_core(items, frame)
+                self._do_training_core_v2(items, frame)
                 if self.read_fail_stop:
                     # 读数失败 → 玩家的要求是「停下来，你找到原因，再看」，
                     # 而不是拿默认项蒙着把这一天走完。
                     self.read_fail_stop = False
                     break
+            elif page == "训练计划预览":
+                # 下周行程预告表（无按钮、点哪都前进）；表格里虽然写着地点名，
+                # 但不是出行页，别去点格子里的字。
+                self.log_info("[训练计划预览] 下周行程预告 → 点屏幕中央推进")
+                self.click_relative(0.5, 0.5)
+            elif page == "训练事件过场":
+                # 没有选项的「训练事件」页（严冬的邀请函 / 演绎时间到）：点一下继续。
+                # 以前归「选项」→ 把画面上的 +16 属性标当选项点 / 图形卡框乱点。
+                self.log_info("[训练事件] 没有选项/卡片 → 过场帧，点屏幕中央推进")
+                self.click_relative(0.5, 0.5)
             elif page in ("点击继续", "本周总结"):
                 # 本周总结是比赛周结算的滚动动画页（球队评分数字一直在变），
                 # 没有明确按钮，和「点击屏幕继续」遮罩一样点一下推进即可。

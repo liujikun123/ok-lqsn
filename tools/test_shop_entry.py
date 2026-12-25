@@ -22,6 +22,7 @@ class Stub:
     _shop_verdict = AutoTask._shop_verdict
     _shop_new_badge = AutoTask._shop_new_badge
     _shop_day_key = AutoTask._shop_day_key
+    _shop_day_same = AutoTask._shop_day_same
 
     # 默认状态
     stamina = 100

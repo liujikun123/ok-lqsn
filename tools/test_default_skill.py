@@ -173,7 +173,7 @@ class CoreStub(AutoTask):
     def _apply_fail_limit(self, scored, cfg):
         return scored
 
-    def _score_item(self, real, level, pct, cfg, equips):
+    def _score_item(self, real, level, pct, cfg, equips=None, skill=None):
         return float(len(real))
 
     def _apply_consciousness_boost(self, scored, cfg):

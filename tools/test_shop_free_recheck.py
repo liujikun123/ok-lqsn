@@ -41,10 +41,14 @@ class Stub:
     SHOP_CATS = AutoTask.SHOP_CATS
     SHOP_NON_ITEM = AutoTask.SHOP_NON_ITEM
     _shop_core = staticmethod(AutoTask._shop_core)
+    _shop_name_bad = AutoTask._shop_name_bad
+    SHOP_BAD_PUNCT = AutoTask.SHOP_BAD_PUNCT
     _shop_match = AutoTask._shop_match
     _shop_kind = AutoTask._shop_kind
     _shop_price = AutoTask._shop_price
     _shop_offers = AutoTask._shop_offers
+    _shop_on_shelf = AutoTask._shop_on_shelf
+    _shop_sold_out = AutoTask._shop_sold_out
 
     def __init__(self):
         self.logs = []

@@ -70,10 +70,12 @@ SHOP = Stub()
 SHOP._shop_kind = __import__("importlib").import_module("src.tasks.AutoTask").AutoTask._shop_kind
 from src.tasks.AutoTask import AutoTask  # noqa: E402
 
-for m in ("_shop_kind", "_shop_price", "_shop_offers", "_shop_plan"):
+for m in ("_shop_kind", "_shop_price", "_shop_offers", "_shop_plan",
+          "_shop_core", "_shop_name_bad", "_shop_on_shelf", "_shop_sold_out"):
     setattr(Stub, m, getattr(AutoTask, m))
 Stub.SHOP_CATS = AutoTask.SHOP_CATS
 Stub.SHOP_NON_ITEM = AutoTask.SHOP_NON_ITEM
+Stub.SHOP_BAD_PUNCT = AutoTask.SHOP_BAD_PUNCT
 Stub.GOLD_KEEP = AutoTask.GOLD_KEEP
 
 
@@ -145,10 +147,10 @@ def _():
     assert name is None, (name, why)
 
 
-@case("器材暴击：上一场有 2 件器材 → 买（显式开启该规则时）")
+@case("器材暴击：玩家 2026-12-25 明确不买了（哪怕显式开启、有器材）")
 def _():
-    name, _, _ = plan([("器材暴击符", 420, 420, 90)], stamina=10, equip=2, enable=["crit"])
-    assert name == "器材暴击符", name
+    name, why, _ = plan([("器材暴击符", 420, 420, 90)], stamina=10, equip=2, enable=["crit"])
+    assert name is None, (name, why)
 
 
 @case("价格是纯数字也能读到（不是只认「N元」）")
@@ -179,9 +181,51 @@ def _():
     assert name == "弹跳秘籍", name
 
 
-@case("第 7 周前属性秘籍一律不买（第 1 周第一天 100 元只剩 90 的教训）")
+@case("第 6 周前属性秘籍不买（第 1 周第一天 100 元只剩 90 的教训）")
 def _():
     name, why, _ = plan([("弹跳秘籍", 420, 420, 60)], gold=500, enable=["stat"], week=1)
+    assert name is None, (name, why)
+
+
+@case("2026-12-25：属性秘籍从第 6 周起可以买（不用手动 enable，走规则限价）")
+def _():
+    name, _, _ = plan([("弹跳秘籍", 420, 420, 60)], gold=500, week=6)
+    assert name == "弹跳秘籍", name
+
+
+@case("第 6 周起不限价：100 元秘籍+ 也买（80 上限取消）")
+def _():
+    name, why, _ = plan([("弹跳秘籍+", 420, 420, 100)], gold=500, week=6)
+    assert name == "弹跳秘籍+", (name, why)
+
+
+@case("第 6 周起不留底：金币 130 买 60 秘籍剩 70 也买（120 留底取消）")
+def _():
+    name, why, _ = plan([("弹跳秘籍", 420, 420, 60)], gold=130, week=6)
+    assert name == "弹跳秘籍", (name, why)
+
+
+@case("教科书也是第 6 周起可以买（第 5 周仍不买）")
+def _():
+    name, _, _ = plan([("体能教科书", 420, 420, 100)], gold=500, week=6)
+    assert name == "体能教科书", name
+    n6, why6, _ = plan([("体能教科书", 420, 420, 100)], gold=500, week=5)
+    assert n6 is None, (n6, why6)
+
+
+@case("三明治 / 补给箱（随机刷出）看到就买：早期、金币 0、价格读不到也买")
+def _():
+    n1, _, _ = plan([("三明治", 420, 420, 50)], gold=0, week=2, stamina=80)
+    assert n1 == "三明治", n1
+    n2, _, _ = plan([("神秘补给箱", 420, 420, 99)], gold=0, week=2, stamina=80)
+    assert n2 == "神秘补给箱", n2
+    n3, _, _ = plan([("三明治", 420, 420, None)], gold=0, week=3, stamina=80)
+    assert n3 == "三明治", n3
+
+
+@case("第 5 周属性秘籍仍不买（阈值是第 6 周）")
+def _():
+    name, why, _ = plan([("弹跳秘籍", 420, 420, 60)], gold=500, week=5)
     assert name is None, (name, why)
 
 
@@ -197,10 +241,10 @@ def _():
     assert name == "弹跳秘籍+", name
 
 
-@case("收尾期不买教科书（提升训练等级，不加属性）")
+@case("2026-12-25：教科书第 6 周起可买，收尾期也照买")
 def _():
     name, why, _ = plan([("体能教科书", 420, 420, 100)], gold=300, week=7)
-    assert name is None, (name, why)
+    assert name == "体能教科书", (name, why)
 
 
 @case("收尾期不买护符（表情一致加成，不加属性）")

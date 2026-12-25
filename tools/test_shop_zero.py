@@ -33,9 +33,14 @@ def card(name, price, cx, cy=300):
 class Stub:
     SHOP_CATS = AutoTask.SHOP_CATS
     SHOP_NON_ITEM = AutoTask.SHOP_NON_ITEM
+    SHOP_BAD_PUNCT = AutoTask.SHOP_BAD_PUNCT
     _shop_kind = AutoTask._shop_kind
     _shop_price = AutoTask._shop_price
     _shop_offers = AutoTask._shop_offers
+    _shop_on_shelf = AutoTask._shop_on_shelf
+    _shop_sold_out = AutoTask._shop_sold_out
+    _shop_core = AutoTask._shop_core
+    _shop_name_bad = AutoTask._shop_name_bad
     _shop_plan = AutoTask._shop_plan
     _shop_zero_names = AutoTask._shop_zero_names
     GOLD_KEEP = AutoTask.GOLD_KEEP

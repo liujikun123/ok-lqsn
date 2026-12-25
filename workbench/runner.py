@@ -5,11 +5,43 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+import time
 from dataclasses import dataclass
 
 import yaml
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
+
+
+# ---------------------------------------------------------------- 子进程环境
+
+# 沙箱会话变量：工作台是被起它的那条命令会话拉起来的，连带继承了那次的
+# LSBOX_* / SANDBOX_* 沙箱会话变量。那条命令会话结束后，这些变量指向的
+# 沙箱会话已经销毁；之后工作台再起子进程，子进程带着陈旧的会话变量启动，
+# 会在解释器启动阶段就被直接结束（退出码 5、零输出产不出任何日志），
+# 表现就是「点了训练没反应 / 一直 idle」。
+# 所以起子进程（以及拉工作台）时一律把这类变量剔干净。
+_SANDBOX_ENV_PREFIXES = ("LSBOX_", "SANDBOX_", "CODEBUDDY_", "WORKBUDDY_")
+_SANDBOX_ENV_EXACT = ("TRACEPARENT", "BAGGAGE", "__PYVENV_LAUNCHER__",
+                      "PYSIDE6_OPTION_PYTHON_ENUM")
+
+
+def clean_sandbox_env(base: dict | None = None) -> dict:
+    """剔掉沙箱会话变量的环境副本（给工作台拉子进程 / wbctl 拉工作台用）。"""
+    src = os.environ if base is None else base
+    return {k: v for k, v in src.items()
+            if k not in _SANDBOX_ENV_EXACT and not k.startswith(_SANDBOX_ENV_PREFIXES)}
+
+
+def child_env(extra: dict | None = None) -> dict:
+    env = clean_sandbox_env()
+    env["PYTHONIOENCODING"] = "utf-8"   # 不然中文日志会炸
+    env["PYTHONUTF8"] = "1"             # 子进程写日志文件也按 UTF-8
+    env["PYTHONUNBUFFERED"] = "1"
+    if extra:
+        env.update(extra)
+    return env
 
 
 # ---------------------------------------------------------------- 路径与配置
@@ -184,10 +216,16 @@ def preflight(root: str | None = None) -> list[CheckItem]:
     except Exception as e:
         out.append(CheckItem("界面库 PySide6", False, str(e)))
 
+    # 注意：这里绝不能在「工作台进程里」真的 import ok！
+    # ok 包 import 时会自动建全局实例并抢占按 cwd 命名的互斥锁，工作台的工作目录
+    # 和训练子进程一样（bsg-auto）→ 工作台自己把锁占了，之后所有 `python -m ok`
+    # 子进程启动后立刻以 exit code 5 退出（日志里只显示「训练已启动」然后秒变 idle）。
+    # 2026-12-24 13:29 实跑踩坑。这里只用 find_spec 静态探测包是否已安装。
     try:
-        import ok  # noqa: F401
-        ver = getattr(ok, "__version__", "")
-        out.append(CheckItem("ok 框架", True, ver or "已安装"))
+        import importlib.util
+        spec = importlib.util.find_spec("ok")
+        out.append(CheckItem("ok 框架", spec is not None,
+                             (spec.origin if spec else "未安装（venv 里 pip install ok）")))
     except Exception as e:
         out.append(CheckItem("ok 框架", False, f"没装：{e}"))
 
@@ -263,7 +301,13 @@ def game_window(root: str | None = None) -> tuple[bool, str]:
 # ---------------------------------------------------------------- 子进程
 
 class Runner(QObject):
-    """跑一条命令，输出按行发信号。同一时间只允许一条（避免两个脚本抢鼠标）。"""
+    """跑一条命令，输出按行发信号。同一时间只允许一条（避免两个脚本抢鼠标）。
+
+    2026-12-24：QProcess 启 `-m ok run_task` 时会无任何输出地退出码 5
+    （同样的 QProcess 代码在独立脚本 / DETACHED / GUI 进程里都正常，找不到根因），
+    改为 subprocess.Popen：stdout/stderr 直接写文件，定时读文件增量转成信号。
+    稳定、可回看原始输出（logs/run_HHMMSS_pid.log）。
+    """
 
     log = Signal(str, str)        # (级别, 文本)  级别: info / warn / error / raw
     state = Signal(str)           # idle / running / stopping
@@ -272,12 +316,20 @@ class Runner(QObject):
     def __init__(self, root: str | None = None, parent=None):
         super().__init__(parent)
         self.root = root or project_root()
-        self.proc: QProcess | None = None
+        self._popen = None
+        self._out_path = ""
+        self._out_pos = 0
+        self._partial = ""
+        self._fh = None
+        self._py_used = "?"
         self.label = ""
+        self._timer = QTimer(self)
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self._poll)
 
     # -- 状态
     def busy(self) -> bool:
-        return self.proc is not None and self.proc.state() != QProcess.NotRunning
+        return self._popen is not None and self._popen.poll() is None
 
     # -- 启动
     def run(self, args: list[str], label: str, python: str | None = None) -> None:
@@ -285,65 +337,170 @@ class Runner(QObject):
             self.log.emit("warn", f"「{self.label}」还在跑，先等它结束或点停止")
             return
         py = python or sys.executable
+        self._py_used = py
         self.label = label
-        self.proc = QProcess(self)
-        self.proc.setWorkingDirectory(self.root)
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONIOENCODING", "utf-8")     # 不然中文日志会炸
-        env.insert("PYTHONUNBUFFERED", "1")
-        self.proc.setProcessEnvironment(env)
-        self.proc.setProcessChannelMode(QProcess.MergedChannels)
-        self.proc.readyReadStandardOutput.connect(self._on_out)
-        self.proc.finished.connect(self._on_finished)
-        self.proc.errorOccurred.connect(self._on_error)
+        self._diag(f"[runner] start {label}: {py} {args} cwd={self.root}")
+        env = child_env()
+        os.makedirs(os.path.join(self.root, "logs"), exist_ok=True)
+        self._out_path = os.path.join(self.root, "logs",
+                                      f"run_{time.strftime('%H%M%S')}_{os.getpid()}.log")
+        self._out_pos = 0
+        self._partial = ""
+        try:
+            self._fh = open(self._out_path, "wb")
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._popen = subprocess.Popen(
+                [py] + list(args), cwd=self.root, env=env,
+                stdin=subprocess.DEVNULL, stdout=self._fh, stderr=subprocess.STDOUT,
+                creationflags=flags)
+        except Exception as e:
+            self._diag(f"[runner] spawn error {e}")
+            self.log.emit("error", f"子进程起不来：{e}")
+            self._popen = None
+            try:
+                if self._fh:
+                    self._fh.close()
+            except Exception:
+                pass
+            self.state.emit("idle")
+            return
+        # 退出码 5 诊断：启动后 1s 看还在不在；不在就补一条环境快照，方便定位
+        # （延后到事件循环里查，不能在 GUI 线程里 sleep）
+        _p = self._popen
+        QTimer.singleShot(1000, lambda p=_p, py=py: self._spawn_diag(py, p))
         self.log.emit("info", f"▶ {label}：{py} {' '.join(args)}")
         self.state.emit("running")
-        self.proc.start(py, args)
+        self._timer.start()
+
+    def _spawn_diag(self, py: str, proc=None) -> None:
+        """Popen 之后 1s 探一次；若子进程秒退，把关键环境写进 wb_runner.log。"""
+        try:
+            p = proc or self._popen
+            if p is None or p is not self._popen:
+                return
+            rc = p.poll()
+            if rc is None:
+                return
+            import hashlib
+            import ctypes
+            cwd = os.getcwd()
+            info = {
+                "parent_pid": os.getpid(), "child_pid": p.pid, "py": py,
+                "py_exists": os.path.exists(py),
+                "cwd": cwd, "exe": sys.executable, "rc": rc,
+                "PYVENV": os.environ.get("__PYVENV_LAUNCHER__"),
+                "PYTHONHOME": os.environ.get("PYTHONHOME"),
+                "PYTHONPATH": os.environ.get("PYTHONPATH"),
+            }
+            try:
+                name = hashlib.md5(cwd.encode()).hexdigest()
+                k = ctypes.windll.kernel32.CreateMutexW
+                k.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+                k.restype = ctypes.c_void_p
+                ctypes.windll.kernel32.SetLastError(0)
+                h = k(None, False, name)
+                info["mutex_exists"] = ctypes.windll.kernel32.GetLastError() == 183
+                # 必须立刻关掉：不关的话工作台进程自己就永久持有这个互斥锁，
+                # 之后所有 `-m ok` 子进程启动即 exit 5（2026-12-24 13:47 踩到）。
+                if h:
+                    _ch = ctypes.windll.kernel32.CloseHandle
+                    _ch.argtypes = [ctypes.c_void_p]
+                    _ch.restype = ctypes.c_int
+                    _ch(ctypes.c_void_p(h))
+            except Exception as e:
+                info["mutex_err"] = str(e)
+            self._diag(f"[runner] EARLY EXIT {info}")
+        except Exception:
+            pass
 
     def stop(self) -> None:
         if not self.busy():
             return
         self.state.emit("stopping")
         self.log.emit("warn", f"正在停止「{self.label}」…")
-        # QProcess.kill 只杀自己那层，ok 有时会再起子进程，所以整棵进程树一起砍
+        # 连子进程树一起砍（ok 有时会再起子进程）
         try:
-            pid = int(self.proc.processId())
-            import subprocess
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self._popen.pid)],
                            capture_output=True, timeout=8)
         except Exception:
             pass
-        self.proc.kill()
+        try:
+            self._popen.kill()
+        except Exception:
+            pass
 
     # -- 内部
-    def _on_out(self) -> None:
-        if not self.proc:
-            return
-        raw = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
-        for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-            line = line.rstrip()
-            if not line:
-                continue
-            low = line.lower()
-            if "error" in low or " traceback" in low or line.startswith("!!"):
-                level = "error"
-            elif "warning" in low or "warn" in low or "暂停" in line:
-                level = "warn"
-            elif "onnxocr - info" in low:
-                level = "raw"        # OCR 引擎的碎碎念，界面上可以过滤
-            else:
-                level = "info"
-            self.log.emit(level, line)
+    def _diag(self, text: str) -> None:
+        """把子进程输出/事件落一份到 logs/wb_runner.log（GUI 日志框外另存，方便排障）。"""
+        try:
+            p = os.path.join(self.root, "logs", "wb_runner.log")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(text.rstrip("\n") + "\n")
+        except Exception:
+            pass
 
-    def _on_finished(self, code: int, status) -> None:
+    def _read_new(self) -> str:
+        """读输出文件的新增部分（按字节偏移）。"""
+        try:
+            with open(self._out_path, "rb") as f:
+                f.seek(self._out_pos)
+                data = f.read()
+                self._out_pos = f.tell()
+            if data:
+                self._diag(data.decode("utf-8", "replace"))
+            return data.decode("utf-8", "replace")
+        except Exception:
+            return ""
+
+    def _poll(self) -> None:
+        if self._popen is None:
+            self._timer.stop()
+            return
+        chunk = self._read_new()
+        if chunk:
+            self._partial += chunk.replace("\r\n", "\n").replace("\r", "\n")
+            lines = self._partial.split("\n")
+            self._partial = lines.pop()
+            for line in lines:
+                self._emit_line(line)
+        if self._popen.poll() is not None:
+            self._finish(self._popen.returncode)
+
+    def _emit_line(self, line: str) -> None:
+        line = line.rstrip()
+        if not line:
+            return
+        low = line.lower()
+        if "error" in low or " traceback" in low or line.startswith("!!"):
+            level = "error"
+        elif "warning" in low or "warn" in low or "暂停" in line:
+            level = "warn"
+        elif "onnxocr - info" in low:
+            level = "raw"
+        else:
+            level = "info"
+        self.log.emit(level, line)
+
+    def _finish(self, code) -> None:
+        if self._popen is None:
+            return
+        chunk = self._read_new()
+        if chunk:
+            self._partial += chunk.replace("\r\n", "\n").replace("\r", "\n")
+        if self._partial.strip():
+            self._emit_line(self._partial)
+        self._partial = ""
+        self._timer.stop()
+        self._diag(f"[runner] finished code={code} py={self._py_used!r} out={self._out_path}")
         self.log.emit("info" if code == 0 else "error",
                       f"■ 「{self.label}」结束，退出码 {code}")
-        self.proc = None
+        try:
+            if self._fh:
+                self._fh.close()
+        except Exception:
+            pass
+        self._fh = None
+        self._popen = None
         self.state.emit("idle")
-        self.done.emit(code, self.label)
-
-    def _on_error(self, err) -> None:
-        if err == QProcess.FailedToStart:
-            self.log.emit("error", "子进程起不来，检查 Python 解释器路径")
-            self.proc = None
-            self.state.emit("idle")
+        self.done.emit(0 if code is None else int(code), self.label)

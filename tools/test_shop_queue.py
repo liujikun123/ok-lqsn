@@ -41,9 +41,13 @@ class Stub:
     _shop_kind = AutoTask._shop_kind
     _shop_price = AutoTask._shop_price
     _shop_offers = AutoTask._shop_offers
+    _shop_on_shelf = AutoTask._shop_on_shelf
+    _shop_sold_out = AutoTask._shop_sold_out
     _shop_plan = AutoTask._shop_plan
     _shop_plan_all = AutoTask._shop_plan_all
     _shop_core = staticmethod(AutoTask._shop_core)
+    _shop_name_bad = AutoTask._shop_name_bad
+    SHOP_BAD_PUNCT = AutoTask.SHOP_BAD_PUNCT
     _shop_match = AutoTask._shop_match
     _shop_screen = AutoTask._shop_screen
     _shop_buy_step = AutoTask._shop_buy_step
@@ -192,6 +196,62 @@ def _():
     assert hit and hit["price"] == 30, hit
     hit2 = s._shop_match(offers, "精力饮料+")
     assert hit2 and hit2["price"] == 50, hit2
+
+
+@case("2026-12-24 16:04：NPC 气泡碎片「一个神秘补余：」不当商品；真·神秘补给箱(0元)仍按 free 收")
+def _():
+    s = make(week="2", gold=300, stamina=80)
+    items = shelf([("神秘补给箱", 420, 300, 0), ("精力饮料", 900, 560, 30)])
+    # 气泡「再买1件我就送你一个神秘补给箱啦！」被 OCR 切出的碎片，附近恰好有 0
+    items += [it("一个神秘补余：", 279, 443), it("0", 279, 480)]
+    offers = s._shop_offers(items, None)
+    names = [o["name"] for o in offers]
+    assert "一个神秘补余：" not in names, names
+    hit = [o for o in offers if o["name"] == "神秘补给箱"]
+    assert hit and hit[0]["kind"] == "free", offers
+
+
+@case("2026-12-24 15:52：点击前复核帧里目标位置变了 → 用复核帧的新坐标点（防点到别件）")
+def _():
+    s = make(week="7", gold=1000)
+    frames = {
+        "f1": shelf([("防守秘籍+", 420, 300, 100)]),
+        "f2": shelf([("防守秘籍+", 500, 310, 100)]),     # 复核时卡片已被重排挪走
+    }
+    seq = ["f1", "f2", "f2"]
+    state = {"i": 0}
+
+    def _frame():
+        v = seq[min(state["i"], len(seq) - 1)]
+        state["i"] += 1
+        return v
+    s._frame = _frame
+    s._texts = lambda frame=None: frames[frame] if frame in frames else s.items_now
+    s.shop_plan_queue = [{"name": "防守秘籍+", "price": 100, "kind": "stat", "why": "stat"}]
+    s._shop_buy_step()
+    assert s.bought and (s.bought[0][1], s.bought[0][2]) == (500, 310), s.bought
+
+
+@case("点击前复核帧里目标已经没了 → 本次不点，名单保留等下一步重扫")
+def _():
+    s = make(week="7", gold=1000)
+    frames = {
+        "f1": shelf([("防守秘籍+", 420, 300, 100)]),
+        "f2": shelf([("精力饮料", 900, 560, 30)]),
+    }
+    seq = ["f1", "f2", "f2"]
+    state = {"i": 0}
+
+    def _frame():
+        v = seq[min(state["i"], len(seq) - 1)]
+        state["i"] += 1
+        return v
+    s._frame = _frame
+    s._texts = lambda frame=None: frames[frame] if frame in frames else s.items_now
+    s.shop_plan_queue = [{"name": "防守秘籍+", "price": 100, "kind": "stat", "why": "stat"}]
+    s._shop_buy_step()
+    assert s.bought == [], s.bought
+    assert [q["name"] for q in s.shop_plan_queue] == ["防守秘籍+"], s.shop_plan_queue
 
 
 def main():

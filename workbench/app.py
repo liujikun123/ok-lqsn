@@ -649,6 +649,17 @@ class Workbench(QMainWindow):
                 self.raise_()
                 self.activateWindow()
                 msg = "工作台已置前"
+            elif cmd == "diag":
+                # 诊断：用 Runner 跑指定 python 参数，验证工作台内的子进程启动
+                dargs = req.get("args") or [
+                    "-c", "import sys,os;print('diag-ok',sys.executable,os.getpid())"]
+                dexe = None
+                if isinstance(dargs, dict):
+                    dexe = dargs.get("exe")
+                    dargs = dargs.get("args") or []
+                self.runner.run([str(x) for x in dargs], "diag",
+                                python=dexe or self._task_python())
+                msg = "diag started"
             else:
                 ok, msg = False, f"未知命令：{cmd}"
         except Exception as e:
@@ -674,8 +685,19 @@ class Workbench(QMainWindow):
             return False, f"游戏未运行（{detail}），CLI 不自动启动游戏"
         args = ["-m", "ok", "run_task", "-c", self.task.get("config", "src.config:config"),
                 self.task.get("name", "AutoTask")]
-        self.runner.run(args, "自动训练")
+        self.runner.run(args, "自动训练", python=self._task_python())
         return True, f"训练已启动（游戏 {detail}）"
+
+    @staticmethod
+    def _task_python():
+        """跑 ok 任务的解释器：必须用装了 ok 框架的 ok-bsg 虚拟环境。
+
+        2026-12-24 踩坑：工作台经 venv 启动器拉起后 sys.executable 指向系统
+        py312，QProcess 用系统 python 跑 `-m ok run_task` 立刻 ModuleNotFoundError
+        退出（界面显示 idle、无任何日志），训练根本没跑。
+        """
+        cand = os.path.join(os.path.dirname(ROOT), "ok-bsg", ".venv", "Scripts", "python.exe")
+        return cand if os.path.exists(cand) else None
 
     # ------------------------------------------------------------ 动作
     def _guard(self) -> bool:
@@ -724,7 +746,7 @@ class Workbench(QMainWindow):
                 return
         args = ["-m", "ok", "run_task", "-c", self.task.get("config", "src.config:config"),
                 self.task.get("name", "AutoTask")]
-        self.runner.run(args, "自动训练")
+        self.runner.run(args, "自动训练", python=self._task_python())
 
     def on_state(self, st: str) -> None:
         busy = st in ("running", "stopping")

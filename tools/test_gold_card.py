@@ -129,10 +129,26 @@ def check_avoid_power():
     return good and good2
 
 
+def check_plus_tolerance():
+    print("--- 偏好写「掌落无声+」、卡面是「掌落无声」（无加号）也要命中 ---")
+    import numpy as np
+    frame = np.zeros((1119, 1936, 3), dtype=np.uint8)
+    items = [T("后段稳固", 300, 496), T("掌落无声", 800, 496), T("快速锁防", 1295, 496)]
+    stub = Stub({300: 0.84, 800: 0.87, 1295: 0.80})
+    stub._tuning = lambda: {"behavior_card": {"prefer": ["掌落无声+"],
+                                              "gold_threshold": 0.5,
+                                              "avoid_keywords": ["威力"]}}
+    stub._do_action_card(items, frame)
+    good = stub.picked_x == 800
+    print(f"{'PASS' if good else 'FAIL'} 选中 x={stub.picked_x}（期望 800=「掌落无声」）")
+    return good
+
+
 if __name__ == "__main__":
     a = check_ratio()
     b = check_pick()
     c = check_avoid_power()
-    ok = a and b and c
+    d = check_plus_tolerance()
+    ok = a and b and c and d
     print("\nRESULT:", "PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
