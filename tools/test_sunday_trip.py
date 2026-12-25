@@ -27,7 +27,7 @@ class Stub:
     PARK_FALLBACK = AutoTask.PARK_FALLBACK
     GAIN_KEYS = AutoTask.GAIN_KEYS
     SYMBOL_GAIN = AutoTask.SYMBOL_GAIN
-    config = {}
+    config = {"排除地点": "游戏厅,林中小屋"}
 
     _read_week = AutoTask._read_week
     _day_key = AutoTask._day_key
@@ -126,6 +126,14 @@ def run(items, stamina=33, sat_done=True):
 
 s = run(PAGE1)
 check("周日第一屏 选湖边步道", s.picked and s.picked[0] == "湖边步道", str(s.picked))
+
+# 2026-12-25 玩家：周日满精力 → 林中小屋（属性+，自动训练=拼图小游戏）已排除；
+#   顶层 湖边步道 卡只写「精力+」满精力被截成 0 分，给属性档兜底 → 仍进子页选中间雾湖泛舟。
+s = run(PAGE1, stamina=130)
+check("满精力第一屏 仍选湖边步道(不去林中小屋)", s.picked and s.picked[0] == "湖边步道", str(s.picked))
+check("排除地点日志含林中小屋", any("排除地点" in x and "林中小屋" in x for x in s.logs), str(s.logs[:3]))
+check("满精力第一屏 湖边步道带兜底档(1,0,1,0)",
+      any("湖边步道" in x and "档位(1, 0, 1, 0)" in x for x in s.logs), str(s.logs))
 
 s = run(PAGE2, stamina=33)       # 缺口 97 → 便当 +90 吃满
 check("缺口97 选雪见便当", s.picked and s.picked[0] == "雪见便当", str(s.picked))
